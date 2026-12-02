@@ -7,8 +7,9 @@ services:
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       FINEPRINT_MODEL: ${FINEPRINT_MODEL:-}
-      PUBLIC_URL: ${PUBLIC_URL:-}
-      STUDIO_URL: ${STUDIO_URL:-https://aylabs-creator-studio.lefeyer.fr}
+      PUBLIC_URL: ${PUBLIC_URL:-https://fineprint.lefeyer.fr}
+      # Réseau local : le domaine public du studio est derrière l'authentification Pangolin.
+      STUDIO_URL: ${STUDIO_URL:-http://192.168.68.87:8080}
       STUDIO_API_KEY: ${STUDIO_API_KEY:-}
       ARCHIVE_DIR: /archive
     volumes:

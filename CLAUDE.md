@@ -191,11 +191,14 @@ unique, volume `fineprint-data` → `/data`, `/mnt/nas/Contrats` → `/archive`
 (`ARCHIVE_DIR`), port hôte **3010**. On pousse avec
 `~/.claude/bin/ship ~/Git/fineprint`.
 
-Variables (Dockhand) : `ANTHROPIC_API_KEY` (secret), `FINEPRINT_MODEL`, `PUBLIC_URL`
-(`http://192.168.68.87:3010`), `STUDIO_URL`, `STUDIO_API_KEY` (secret, même valeur que
-`FINEPRINT_API_KEY` dans la stack du studio, qui joint Fine Print par
-`http://192.168.68.87:3010`).
+Variables : `ANTHROPIC_API_KEY` (secret, Dockhand), `FINEPRINT_MODEL`, `PUBLIC_URL`
+(`https://fineprint.lefeyer.fr`, écrit dans le compose de la stack), `STUDIO_URL`
+(`http://192.168.68.87:8080`, **le réseau local** : vu depuis le homelab, le domaine public
+du studio renvoie la page de connexion Pangolin au lieu de son API), `STUDIO_API_KEY`
+(secret, même valeur que `FINEPRINT_API_KEY` dans la stack du studio, qui joint Fine Print
+par `http://192.168.68.87:3010`), `ARCHIVE_DIR`.
 
-**Aucune authentification sur l'interface** : Fine Print n'est **pas** exposé par Pangolin,
-seulement sur le réseau local / VPN. Les contrats sont sensibles ; une exposition publique
-demanderait d'abord une authentification (Pangolin SSO, par exemple).
+**Aucune authentification dans l'application.** Elle est exposée par Pangolin sur
+`fineprint.lefeyer.fr` : la ressource **doit** garder l'authentification Pangolin (SSO)
+activée, sinon contrats, profil (SIRET, adresse) et agent IA (facturé) sont ouverts à tous.
+La route `/api/studio/...` du studio passe par le réseau local avec sa clé, sans Pangolin.
