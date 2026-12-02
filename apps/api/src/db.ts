@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.ts';
 
@@ -99,6 +100,43 @@ const MIGRATIONS: string[] = [
   );
   INSERT INTO profile (id) VALUES ('default');
   `,
+  // 3 : un contrat devient un fil de versions. Le document de chaque contrat existant
+  // devient sa v1 ; ses analyses et ses messages s'y rattachent. Les colonnes file_* et
+  // text de contracts restent en base, mortes. Les fichiers sont renommés par
+  // moveLegacyFiles (files/<contrat> → files/<version>).
+  `
+  CREATE TABLE contract_versions (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL REFERENCES contracts(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    file_name TEXT,
+    file_mime TEXT,
+    file_size INTEGER,
+    text TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    stored_at TEXT,
+    archive_path TEXT,
+    archive_error TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (contract_id, number)
+  );
+
+  INSERT INTO contract_versions (id, contract_id, number, file_name, file_mime, file_size,
+    text, created_at)
+  SELECT lower(hex(randomblob(16))), id, 1, file_name, file_mime, file_size, text, updated_at
+  FROM contracts WHERE file_name IS NOT NULL OR trim(text) != '';
+
+  ALTER TABLE analyses ADD COLUMN version_id TEXT
+    REFERENCES contract_versions(id) ON DELETE CASCADE;
+  UPDATE analyses SET version_id = (
+    SELECT v.id FROM contract_versions v WHERE v.contract_id = analyses.contract_id);
+  DELETE FROM analyses WHERE version_id IS NULL;
+
+  ALTER TABLE drafts ADD COLUMN version_id TEXT
+    REFERENCES contract_versions(id) ON DELETE SET NULL;
+  UPDATE drafts SET version_id = (
+    SELECT v.id FROM contract_versions v WHERE v.contract_id = drafts.contract_id);
+  `,
 ];
 
 export type Db = DatabaseSync;
@@ -120,7 +158,25 @@ export const openDatabase = (): Db => {
       throw error;
     }
   }
+  moveLegacyFiles(db);
   return db;
+};
+
+/**
+ * Avant les versions, le fichier d'un contrat vivait à files/<contrat>. Il devient celui de
+ * sa v1. Idempotent : ne fait rien une fois le fichier déplacé.
+ */
+const moveLegacyFiles = (db: Db): void => {
+  const rows = db
+    .prepare(
+      'SELECT id, contract_id FROM contract_versions WHERE number = 1 AND file_name IS NOT NULL',
+    )
+    .all() as { id: string; contract_id: string }[];
+  for (const row of rows) {
+    const legacy = path.join(config.filesDir, row.contract_id);
+    const target = path.join(config.filesDir, row.id);
+    if (fs.existsSync(legacy) && !fs.existsSync(target)) fs.renameSync(legacy, target);
+  }
 };
 
 export const now = (): string => new Date().toISOString();

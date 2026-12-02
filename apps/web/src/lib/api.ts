@@ -2,6 +2,7 @@ import type {
   Analysis,
   ChatMessage,
   ContractStatus,
+  ContractVersion,
   ContractView,
   Draft,
   Memory,
@@ -51,7 +52,6 @@ export interface ContractPayload {
   startDate?: string | null;
   endDate?: string | null;
   notes?: string;
-  text?: string;
 }
 
 export interface Status {
@@ -59,6 +59,7 @@ export interface Status {
   model: string;
   studioUrl: string;
   studioKeyConfigured: boolean;
+  archiveConfigured: boolean;
 }
 
 export const api = {
@@ -71,29 +72,51 @@ export const api = {
   updateContract: (id: string, payload: ContractPayload) =>
     request<ContractView>(`/contracts/${id}`, json('PATCH', payload)),
   deleteContract: (id: string) => request<void>(`/contracts/${id}`, { method: 'DELETE' }),
-  uploadFile: (id: string, file: File) =>
-    request<ContractView>(`/contracts/${id}/file`, {
-      method: 'PUT',
+  /** Une nouvelle version : un fichier, ou un texte collé. `store` la stocke d'office. */
+  addVersion: (
+    id: string,
+    input: { file: File | null; text: string; note: string; store: boolean },
+  ) =>
+    request<{ contract: ContractView; version: ContractVersion }>(`/contracts/${id}/versions`, {
+      method: 'POST',
       headers: {
-        'Content-Type': file.type || 'application/octet-stream',
-        'X-File-Name': encodeURIComponent(file.name),
+        'Content-Type': input.file ? input.file.type || 'application/octet-stream' : 'text/plain',
+        'X-File-Name': encodeURIComponent(input.file ? input.file.name : 'texte.txt'),
+        'X-Version-Note': encodeURIComponent(input.note),
+        ...(input.file ? {} : { 'X-Pasted': '1' }),
+        ...(input.store ? { 'X-Store': '1' } : {}),
       },
-      body: file,
+      body: input.file ?? input.text,
     }),
-  removeFile: (id: string) => request<ContractView>(`/contracts/${id}/file`, { method: 'DELETE' }),
-  fileUrl: (id: string, version: number) => `/api/contracts/${id}/file?v=${version}`,
+  versionFileUrl: (id: string, versionId: string) =>
+    `/api/contracts/${id}/versions/${versionId}/file`,
+  updateVersionNote: (id: string, versionId: string, note: string) =>
+    request<ContractView>(`/contracts/${id}/versions/${versionId}`, json('PATCH', { note })),
+  storeVersion: (id: string, versionId: string) =>
+    request<ContractView>(`/contracts/${id}/versions/${versionId}/store`, { method: 'POST' }),
+  unstoreVersion: (id: string, versionId: string) =>
+    request<ContractView>(`/contracts/${id}/versions/${versionId}/store`, { method: 'DELETE' }),
+  deleteVersion: (id: string, versionId: string) =>
+    request<ContractView>(`/contracts/${id}/versions/${versionId}`, { method: 'DELETE' }),
 
-  analysis: (id: string) => request<Analysis | null>(`/contracts/${id}/analysis`),
-  analyze: (id: string) =>
+  /** La dernière analyse de chaque version. */
+  analyses: (id: string) => request<Analysis[]>(`/contracts/${id}/analyses`),
+  analyze: (id: string, versionId: string) =>
     request<{ analysis: Analysis; suggested: Memory[] }>(
-      `/contracts/${id}/analysis?today=${localToday()}`,
+      `/contracts/${id}/versions/${versionId}/analysis?today=${localToday()}`,
       { method: 'POST' },
     ),
 
   drafts: (id: string) => request<Draft[]>(`/contracts/${id}/drafts`),
   createDraft: (
     id: string,
-    payload: { instruction: string; points: string[]; tone: string; language: string },
+    payload: {
+      versionId: string;
+      instruction: string;
+      points: string[];
+      tone: string;
+      language: string;
+    },
   ) =>
     request<{ draft: Draft; suggested: Memory[] }>(
       `/contracts/${id}/drafts`,

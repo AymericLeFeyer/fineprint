@@ -5,6 +5,7 @@ import type {
   ChatMessage,
   Contract,
   ContractStatus,
+  ContractVersion,
   ContractView,
   Draft,
   LinkedSponsorship,
@@ -30,25 +31,51 @@ const toContract = (row: Row): Contract => ({
   startDate: str(row.start_date),
   endDate: str(row.end_date),
   notes: String(row.notes),
-  text: String(row.text),
-  file: row.file_name
-    ? {
-        name: String(row.file_name),
-        mime: String(row.file_mime),
-        size: Number(row.file_size ?? 0),
-      }
-    : null,
-  documentVersion: Number(row.file_version),
   createdAt: String(row.created_at),
   updatedAt: String(row.updated_at),
 });
 
-const toAnalysis = (row: Row): Analysis => ({
+/** `analyzed_at` vient d'une sous-requête : la date de la dernière analyse de la version. */
+const VERSION_SQL = `SELECT v.*, (SELECT MAX(a.created_at) FROM analyses a WHERE a.version_id = v.id)
+  AS analyzed_at FROM contract_versions v`;
+
+const toVersion = (row: Row): ContractVersion => ({
   id: String(row.id),
   contractId: String(row.contract_id),
-  model: String(row.model),
-  fileVersion: Number(row.file_version),
-  result: JSON.parse(String(row.result)) as AnalysisResult,
+  number: Number(row.number),
+  file: row.file_name
+    ? { name: String(row.file_name), mime: String(row.file_mime), size: Number(row.file_size ?? 0) }
+    : null,
+  text: String(row.text),
+  note: String(row.note),
+  storedAt: str(row.stored_at),
+  archive: { path: str(row.archive_path), error: str(row.archive_error) },
+  analyzedAt: str(row.analyzed_at),
+  createdAt: String(row.created_at),
+});
+
+const toAnalysis = (row: Row): Analysis => {
+  const result = JSON.parse(String(row.result)) as AnalysisResult;
+  // Les analyses d'avant les versions n'ont ni « changes » ni « requests ».
+  result.changes ??= [];
+  result.requests ??= [];
+  return {
+    id: String(row.id),
+    contractId: String(row.contract_id),
+    versionId: String(row.version_id),
+    model: String(row.model),
+    result,
+    createdAt: String(row.created_at),
+  };
+};
+
+const toDraft = (row: Row): Draft => ({
+  id: String(row.id),
+  contractId: String(row.contract_id),
+  versionId: str(row.version_id),
+  instruction: String(row.instruction),
+  subject: String(row.subject),
+  body: String(row.body),
   createdAt: String(row.created_at),
 });
 
@@ -72,7 +99,6 @@ export interface ContractInput {
   startDate?: string | null;
   endDate?: string | null;
   notes?: string;
-  text?: string;
 }
 
 const PROFILE_COLUMNS: Record<keyof Profile, string> = {
@@ -97,11 +123,10 @@ const CONTRACT_COLUMNS: Record<keyof ContractInput, string> = {
   startDate: 'start_date',
   endDate: 'end_date',
   notes: 'notes',
-  text: 'text',
 };
 
 /**
- * Tout le SQL de l'outil. Une seule classe : le domaine tient en six tables, et les
+ * Tout le SQL de l'outil. Une seule classe : le domaine tient en quelques tables, et les
  * découper en dépôts n'apporterait que des imports.
  */
 export class Store {
@@ -128,14 +153,14 @@ export class Store {
     return this.toView(this.findContract(id));
   }
 
-  createContract(input: ContractInput & { title: string }): ContractView {
+  createContract(input: ContractInput & { title: string }): Contract {
     const id = newId();
     const stamp = now();
     this.db
       .prepare(
         `INSERT INTO contracts (id, title, brand_name, status, amount_cents, signed_at, start_date,
-           end_date, notes, text, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           end_date, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -147,14 +172,13 @@ export class Store {
         input.startDate ?? null,
         input.endDate ?? null,
         input.notes ?? '',
-        input.text ?? '',
         stamp,
         stamp,
       );
-    return this.contractView(id);
+    return this.findContract(id);
   }
 
-  updateContract(id: string, input: ContractInput): ContractView {
+  updateContract(id: string, input: ContractInput): void {
     this.findContract(id);
     const sets: string[] = [];
     const values: (string | number | null)[] = [];
@@ -164,30 +188,13 @@ export class Store {
       sets.push(`${column} = ?`);
       values.push(value);
     }
-    if (input.text !== undefined) sets.push('file_version = file_version + 1');
     sets.push('updated_at = ?');
     values.push(now(), id);
     this.db.prepare(`UPDATE contracts SET ${sets.join(', ')} WHERE id = ?`).run(...values);
-    return this.contractView(id);
   }
 
-  /** Un nouveau fichier fait monter la version : l'analyse précédente devient périmée. */
-  setFile(id: string, file: { name: string; mime: string; size: number; text: string }): void {
-    this.db
-      .prepare(
-        `UPDATE contracts SET file_name = ?, file_mime = ?, file_size = ?, text = ?,
-           file_version = file_version + 1, updated_at = ? WHERE id = ?`,
-      )
-      .run(file.name, file.mime, file.size, file.text, now(), id);
-  }
-
-  clearFile(id: string): void {
-    this.db
-      .prepare(
-        `UPDATE contracts SET file_name = NULL, file_mime = NULL, file_size = NULL,
-           file_version = file_version + 1, updated_at = ? WHERE id = ?`,
-      )
-      .run(now(), id);
+  private touch(id: string): void {
+    this.db.prepare('UPDATE contracts SET updated_at = ? WHERE id = ?').run(now(), id);
   }
 
   deleteContract(id: string): void {
@@ -196,16 +203,119 @@ export class Store {
   }
 
   private toView(contract: Contract): ContractView {
-    const analysis = this.latestAnalysis(contract.id);
+    const versions = this.versions(contract.id);
+    const reference = versions.find((v) => v.storedAt) ?? null;
+    const summary =
+      (reference?.analyzedAt ? reference : null) ?? versions.find((v) => v.analyzedAt) ?? null;
+    const analysis = summary ? this.analysisOf(summary.id) : null;
     return {
       ...contract,
       sponsorships: this.sponsorshipsOf(contract.id),
+      versions,
+      referenceVersionId: reference?.id ?? null,
+      summaryVersionId: summary?.id ?? null,
       analyzedAt: analysis?.createdAt ?? null,
-      analysisStale: analysis ? analysis.fileVersion !== contract.documentVersion : false,
       tldr: analysis?.result.tldr ?? null,
       redFlagsHigh:
         analysis?.result.redFlags.filter((flag) => flag.severity === 'high').length ?? 0,
     };
+  }
+
+  // ── Versions ──────────────────────────────────────────────────────────────
+
+  /** Du plus récent au plus ancien. */
+  versions(contractId: string): ContractVersion[] {
+    const rows = this.db
+      .prepare(`${VERSION_SQL} WHERE v.contract_id = ? ORDER BY v.number DESC`)
+      .all(contractId) as Row[];
+    return rows.map(toVersion);
+  }
+
+  findVersion(contractId: string, versionId: string): ContractVersion {
+    const row = this.db
+      .prepare(`${VERSION_SQL} WHERE v.id = ? AND v.contract_id = ?`)
+      .get(versionId, contractId) as Row | undefined;
+    if (!row) throw notFound('Version');
+    return toVersion(row);
+  }
+
+  latestVersion(contractId: string): ContractVersion | null {
+    return this.versions(contractId)[0] ?? null;
+  }
+
+  /** La version juste avant celle-ci, pour comparer. */
+  previousVersion(version: ContractVersion): ContractVersion | null {
+    const row = this.db
+      .prepare(
+        `${VERSION_SQL} WHERE v.contract_id = ? AND v.number < ? ORDER BY v.number DESC LIMIT 1`,
+      )
+      .get(version.contractId, version.number) as Row | undefined;
+    return row ? toVersion(row) : null;
+  }
+
+  /** Le numéro est réservé ici ; le fichier est écrit ensuite sous l'identifiant rendu. */
+  createVersion(
+    contractId: string,
+    input: {
+      file: { name: string; mime: string; size: number } | null;
+      text: string;
+      note: string;
+    },
+  ): ContractVersion {
+    this.findContract(contractId);
+    const id = newId();
+    const { next } = this.db
+      .prepare(
+        'SELECT COALESCE(MAX(number), 0) + 1 AS next FROM contract_versions WHERE contract_id = ?',
+      )
+      .get(contractId) as { next: number };
+    this.db
+      .prepare(
+        `INSERT INTO contract_versions (id, contract_id, number, file_name, file_mime, file_size,
+           text, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        contractId,
+        next,
+        input.file?.name ?? null,
+        input.file?.mime ?? null,
+        input.file?.size ?? null,
+        input.text,
+        input.note,
+        now(),
+      );
+    this.touch(contractId);
+    return this.findVersion(contractId, id);
+  }
+
+  setVersionText(versionId: string, text: string): void {
+    this.db.prepare('UPDATE contract_versions SET text = ? WHERE id = ?').run(text, versionId);
+  }
+
+  updateVersionNote(contractId: string, versionId: string, note: string): void {
+    this.findVersion(contractId, versionId);
+    this.db.prepare('UPDATE contract_versions SET note = ? WHERE id = ?').run(note, versionId);
+  }
+
+  setStored(versionId: string, stored: boolean): void {
+    this.db
+      .prepare('UPDATE contract_versions SET stored_at = ? WHERE id = ?')
+      .run(stored ? now() : null, versionId);
+  }
+
+  setVersionArchive(versionId: string, archive: { path: string | null; error: string | null }) {
+    this.db
+      .prepare(
+        'UPDATE contract_versions SET archive_path = COALESCE(?, archive_path), archive_error = ? WHERE id = ?',
+      )
+      .run(archive.path, archive.error, versionId);
+  }
+
+  deleteVersion(contractId: string, versionId: string): void {
+    this.findVersion(contractId, versionId);
+    this.db.prepare('DELETE FROM contract_versions WHERE id = ?').run(versionId);
+    this.touch(contractId);
   }
 
   // ── Sponsos du studio ─────────────────────────────────────────────────────
@@ -241,7 +351,7 @@ export class Store {
       .run(contractId, sponsorshipId);
   }
 
-  contractsForSponsorship(sponsorshipId: string): Contract[] {
+  contractsForSponsorship(sponsorshipId: string): ContractView[] {
     const rows = this.db
       .prepare(
         `SELECT c.* FROM contracts c
@@ -249,51 +359,76 @@ export class Store {
          WHERE l.sponsorship_id = ? ORDER BY c.updated_at DESC`,
       )
       .all(sponsorshipId) as Row[];
-    return rows.map(toContract);
+    return rows.map((row) => this.toView(toContract(row)));
   }
 
   // ── Analyses ──────────────────────────────────────────────────────────────
 
-  latestAnalysis(contractId: string): Analysis | null {
+  /** La dernière analyse d'une version. */
+  analysisOf(versionId: string): Analysis | null {
     const row = this.db
-      .prepare('SELECT * FROM analyses WHERE contract_id = ? ORDER BY created_at DESC LIMIT 1')
-      .get(contractId) as Row | undefined;
+      .prepare('SELECT * FROM analyses WHERE version_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(versionId) as Row | undefined;
     return row ? toAnalysis(row) : null;
   }
 
-  saveAnalysis(contractId: string, model: string, fileVersion: number, result: AnalysisResult) {
+  /** La dernière analyse de chaque version du contrat. */
+  analyses(contractId: string): Analysis[] {
+    return this.versions(contractId).flatMap((version) => {
+      const analysis = this.analysisOf(version.id);
+      return analysis ? [analysis] : [];
+    });
+  }
+
+  saveAnalysis(version: ContractVersion, model: string, result: AnalysisResult): Analysis {
     const id = newId();
     this.db
       .prepare(
-        'INSERT INTO analyses (id, contract_id, model, file_version, result, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT INTO analyses (id, contract_id, version_id, model, file_version, result, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, contractId, model, fileVersion, JSON.stringify(result), now());
+      .run(
+        id,
+        version.contractId,
+        version.id,
+        model,
+        version.number,
+        JSON.stringify(result),
+        now(),
+      );
+    this.touch(version.contractId);
     return toAnalysis(this.db.prepare('SELECT * FROM analyses WHERE id = ?').get(id) as Row);
   }
 
   // ── Brouillons ────────────────────────────────────────────────────────────
 
-  drafts(contractId: string): Draft[] {
-    const rows = this.db
-      .prepare('SELECT * FROM drafts WHERE contract_id = ? ORDER BY created_at DESC')
-      .all(contractId) as Row[];
-    return rows.map((row) => ({
-      id: String(row.id),
-      contractId: String(row.contract_id),
-      instruction: String(row.instruction),
-      subject: String(row.subject),
-      body: String(row.body),
-      createdAt: String(row.created_at),
-    }));
+  drafts(contractId: string, versionId?: string): Draft[] {
+    const rows = (
+      versionId
+        ? this.db
+            .prepare(
+              'SELECT * FROM drafts WHERE contract_id = ? AND version_id = ? ORDER BY created_at DESC',
+            )
+            .all(contractId, versionId)
+        : this.db
+            .prepare('SELECT * FROM drafts WHERE contract_id = ? ORDER BY created_at DESC')
+            .all(contractId)
+    ) as Row[];
+    return rows.map(toDraft);
   }
 
-  saveDraft(contractId: string, draft: { instruction: string; subject: string; body: string }) {
+  saveDraft(
+    contractId: string,
+    draft: { versionId: string | null; instruction: string; subject: string; body: string },
+  ): Draft {
+    const id = newId();
     this.db
       .prepare(
-        'INSERT INTO drafts (id, contract_id, instruction, subject, body, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT INTO drafts (id, contract_id, version_id, instruction, subject, body, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(newId(), contractId, draft.instruction, draft.subject, draft.body, now());
-    return this.drafts(contractId)[0]!;
+      .run(id, contractId, draft.versionId, draft.instruction, draft.subject, draft.body, now());
+    return toDraft(this.db.prepare('SELECT * FROM drafts WHERE id = ?').get(id) as Row);
   }
 
   deleteDraft(contractId: string, id: string): void {

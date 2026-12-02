@@ -1,21 +1,29 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   Check,
+  ChevronDown,
   Copy,
+  ExternalLink,
   FileText,
+  GitCommitVertical,
+  HardDrive,
   Link2,
   MessageSquare,
   PenLine,
+  Plus,
   RefreshCw,
   Send,
   Sparkles,
   Trash2,
   Unlink,
-  Upload,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { AnalysisView, ChangesList, RequestsList } from '../components/AnalysisView.tsx';
+import { VersionUploader, type VersionInput } from '../components/VersionUploader.tsx';
 import {
   Badge,
   Button,
@@ -30,25 +38,23 @@ import {
   cn,
 } from '../components/ui.tsx';
 import { api, type ContractPayload } from '../lib/api.ts';
+import { STATUS_LABELS, STATUS_TONES, formatDate, formatEuros } from '../lib/labels.ts';
 import {
-  SEVERITY_DOTS,
-  SEVERITY_LABELS,
-  SEVERITY_TONES,
-  STATUS_LABELS,
-  STATUS_TONES,
-  formatDate,
-  formatEuros,
-} from '../lib/labels.ts';
-import { CONTRACT_STATUSES, type ContractView, type ContractStatus } from '../lib/types.ts';
+  CONTRACT_STATUSES,
+  type Analysis,
+  type ContractStatus,
+  type ContractVersion,
+  type ContractView,
+} from '../lib/types.ts';
 import { SuggestedMemories } from './MemoryPage.tsx';
 
-type Tab = 'resume' | 'negocier' | 'discussion' | 'document' | 'infos';
+type Tab = 'fil' | 'resume' | 'negocier' | 'discussion' | 'infos';
 
 const TABS: { id: Tab; label: string; icon: typeof FileText }[] = [
-  { id: 'resume', label: 'Résumé', icon: Sparkles },
+  { id: 'fil', label: 'Versions', icon: GitCommitVertical },
+  { id: 'resume', label: 'Analyse', icon: Sparkles },
   { id: 'negocier', label: 'Négocier', icon: PenLine },
   { id: 'discussion', label: 'Discussion', icon: MessageSquare },
-  { id: 'document', label: 'Document', icon: FileText },
   { id: 'infos', label: 'Infos & sponsos', icon: Link2 },
 ];
 
@@ -60,180 +66,426 @@ const useInvalidateAgent = (id: string) => {
       queryClient.invalidateQueries({ queryKey: ['memories'] }),
       queryClient.invalidateQueries({ queryKey: ['contracts'] }),
       queryClient.invalidateQueries({ queryKey: ['contract', id] }),
+      queryClient.invalidateQueries({ queryKey: ['analyses', id] }),
     ]);
 };
 
-const List = ({ items, empty }: { items: string[]; empty: string }) =>
-  items.length ? (
-    <ul className="list-disc space-y-1 pl-5 text-sm">
-      {items.map((item, index) => (
-        <li key={index}>{item}</li>
-      ))}
-    </ul>
-  ) : (
-    <p className="text-sm text-muted">{empty}</p>
-  );
+const useAnalyses = (id: string) =>
+  useQuery({ queryKey: ['analyses', id], queryFn: () => api.analyses(id) });
 
-// ── Résumé ────────────────────────────────────────────────────────────────────
+const byVersion = (analyses: Analysis[] | undefined) =>
+  new Map((analyses ?? []).map((a) => [a.versionId, a]));
 
-const SummaryTab = ({ contract }: { contract: ContractView }) => {
-  const analysis = useQuery({
-    queryKey: ['analysis', contract.id],
-    queryFn: () => api.analysis(contract.id),
-  });
-  const queryClient = useQueryClient();
-  const invalidate = useInvalidateAgent(contract.id);
-  const analyze = useMutation({
-    mutationFn: () => api.analyze(contract.id),
-    onSuccess: async ({ analysis: result }) => {
-      queryClient.setQueryData(['analysis', contract.id], result);
+/**
+ * L'analyse d'une version prend une à deux minutes : elle vit au niveau de la page pour
+ * survivre à un changement d'onglet, et chaque carte de version lit son propre état.
+ */
+const useAnalyzer = (contractId: string) => {
+  const invalidate = useInvalidateAgent(contractId);
+  const [pending, setPending] = useState<Set<string>>(new Set());
+  const [errors, setErrors] = useState<Map<string, string>>(new Map());
+  const run = async (versionId: string) => {
+    setPending((prev) => new Set(prev).add(versionId));
+    setErrors((prev) => {
+      const next = new Map(prev);
+      next.delete(versionId);
+      return next;
+    });
+    try {
+      await api.analyze(contractId, versionId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setErrors((prev) => new Map(prev).set(versionId, message));
+    } finally {
+      setPending((prev) => {
+        const next = new Set(prev);
+        next.delete(versionId);
+        return next;
+      });
       await invalidate();
+    }
+  };
+  return { run, pending, errors };
+};
+
+type Analyzer = ReturnType<typeof useAnalyzer>;
+
+const VersionSelect = ({
+  contract,
+  value,
+  onChange,
+}: {
+  contract: ContractView;
+  value: string;
+  onChange: (id: string) => void;
+}) => (
+  <Select value={value} onChange={(e) => onChange(e.target.value)} className="max-w-xs">
+    {contract.versions.map((v) => (
+      <option key={v.id} value={v.id}>
+        v{v.number} · {formatDate(v.createdAt)}
+        {v.id === contract.referenceVersionId ? ' · référence' : ''}
+        {v.analyzedAt ? '' : ' · pas analysée'}
+      </option>
+    ))}
+  </Select>
+);
+
+// ── Versions (le fil) ─────────────────────────────────────────────────────────
+
+const VersionCard = ({
+  contract,
+  version,
+  analysis,
+  analyzer,
+  draftsCount,
+  agentConfigured,
+  archiveConfigured,
+  onOpenAnalysis,
+}: {
+  contract: ContractView;
+  version: ContractVersion;
+  analysis: Analysis | undefined;
+  analyzer: Analyzer;
+  draftsCount: number;
+  agentConfigured: boolean;
+  archiveConfigured: boolean;
+  onOpenAnalysis: () => void;
+}) => {
+  const queryClient = useQueryClient();
+  const refresh = (view: ContractView) => {
+    queryClient.setQueryData(['contract', contract.id], view);
+    return queryClient.invalidateQueries({ queryKey: ['contracts'] });
+  };
+  const storeIt = useMutation({
+    mutationFn: () => api.storeVersion(contract.id, version.id),
+    onSuccess: refresh,
+  });
+  const unstore = useMutation({
+    mutationFn: () => api.unstoreVersion(contract.id, version.id),
+    onSuccess: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: () => api.deleteVersion(contract.id, version.id),
+    onSuccess: async (view) => {
+      await refresh(view);
+      await queryClient.invalidateQueries({ queryKey: ['analyses', contract.id] });
     },
   });
-
-  const result = analysis.data?.result;
-  const hasDocument = Boolean(contract.file || contract.text.trim());
-
-  const header = (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <p className="text-sm text-muted">
-        {analysis.data
-          ? `Analysé le ${formatDate(analysis.data.createdAt)} (${analysis.data.model})`
-          : 'L’agent lit le contrat en entier, à la lumière de ta mémoire.'}
-        {contract.analysisStale ? (
-          <span className="ml-2 text-warn">Le document a changé depuis.</span>
-        ) : null}
-      </p>
-      <Button
-        variant={analysis.data && !contract.analysisStale ? 'secondary' : 'primary'}
-        onClick={() => analyze.mutate()}
-        loading={analyze.isPending}
-        disabled={!hasDocument}
-        title={hasDocument ? undefined : 'Ajoute d’abord le document'}
-      >
-        {analysis.data ? <RefreshCw className="size-4" /> : <Sparkles className="size-4" />}
-        {analyze.isPending
-          ? 'Lecture en cours…'
-          : analysis.data
-            ? 'Réanalyser'
-            : 'Analyser le contrat'}
-      </Button>
-    </div>
-  );
+  const [showText, setShowText] = useState(false);
+  const isReference = version.id === contract.referenceVersionId;
+  const analyzing = analyzer.pending.has(version.id);
+  const result = analysis?.result;
+  const refused =
+    result?.requests.filter((r) => r.status === 'refused' || r.status === 'not_addressed').length ??
+    0;
 
   return (
-    <div className="space-y-4">
-      {header}
-      <ErrorText error={analyze.error} />
+    <Card className={cn(isReference && 'border-accent/50')}>
+      <div className="flex flex-wrap items-start gap-2">
+        <span className="rounded-md bg-ink px-2 py-0.5 text-sm font-semibold text-paper">
+          v{version.number}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="text-muted">Reçue le {formatDate(version.createdAt)}</span>
+            {isReference ? (
+              <Badge className="bg-accent/15 text-accent">Référence</Badge>
+            ) : version.storedAt ? (
+              <Badge className="bg-subtle">Stockée</Badge>
+            ) : null}
+            {analysis ? (
+              <Badge className="bg-subtle">
+                <Sparkles className="size-3" /> Analysée le {formatDate(analysis.createdAt)}
+              </Badge>
+            ) : null}
+            {draftsCount ? (
+              <Badge className="bg-subtle">
+                <PenLine className="size-3" /> {draftsCount} message{draftsCount > 1 ? 's' : ''}
+              </Badge>
+            ) : null}
+          </div>
+          {version.note ? <p className="mt-1 text-sm">{version.note}</p> : null}
+          <div className="mt-1 text-sm">
+            {version.file ? (
+              <a
+                href={api.versionFileUrl(contract.id, version.id)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-accent hover:underline"
+              >
+                <FileText className="size-3.5" /> {version.file.name}
+                <ExternalLink className="size-3" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowText(!showText)}
+                className="inline-flex items-center gap-1 text-accent hover:underline"
+              >
+                <FileText className="size-3.5" /> Texte collé
+                <ChevronDown className={cn('size-3 transition', showText && 'rotate-180')} />
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          <Button
+            variant={analysis ? 'ghost' : 'primary'}
+            loading={analyzing}
+            disabled={!agentConfigured}
+            onClick={() => analyzer.run(version.id)}
+          >
+            {analysis ? <RefreshCw className="size-4" /> : <Sparkles className="size-4" />}
+            {analyzing ? 'Lecture…' : analysis ? 'Réanalyser' : 'Analyser'}
+          </Button>
+          {isReference || version.storedAt ? (
+            <Button
+              variant="ghost"
+              title="Ne plus en faire la référence (la copie NAS reste)"
+              loading={unstore.isPending}
+              onClick={() => unstore.mutate()}
+            >
+              <ArchiveRestore className="size-4" />
+            </Button>
+          ) : (
+            <Button loading={storeIt.isPending} onClick={() => storeIt.mutate()}>
+              <Archive className="size-4" /> Stocker
+            </Button>
+          )}
+          <Button
+            variant="danger"
+            title="Supprimer cette version"
+            loading={remove.isPending}
+            onClick={() => {
+              if (confirm(`Supprimer la v${version.number}, son fichier, son analyse ?`))
+                remove.mutate();
+            }}
+          >
+            <Trash2 className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      {showText ? (
+        <pre className="mt-3 max-h-80 overflow-auto rounded-lg bg-subtle p-3 font-mono text-xs whitespace-pre-wrap">
+          {version.text}
+        </pre>
+      ) : null}
+
+      {version.storedAt && archiveConfigured ? (
+        <p className="mt-2 flex items-center gap-1.5 text-xs">
+          <HardDrive className="size-3.5 text-muted" />
+          {version.archive.error ? (
+            <>
+              <span className="text-danger">Copie NAS impossible : {version.archive.error}</span>
+              <button
+                type="button"
+                className="text-accent hover:underline"
+                onClick={() => storeIt.mutate()}
+              >
+                Réessayer
+              </button>
+            </>
+          ) : version.archive.path ? (
+            <span className="truncate text-muted" title={version.archive.path}>
+              {version.archive.path.replace(/^\/archive\/?/, 'Contrats/')}
+            </span>
+          ) : null}
+        </p>
+      ) : null}
+
+      <ErrorText error={analyzer.errors.get(version.id) ?? storeIt.error ?? remove.error} />
+
+      {result ? (
+        <div className="mt-3 space-y-3 border-t border-line pt-3">
+          <p className="text-sm">{result.tldr}</p>
+          {result.requests.length ? (
+            <details open={refused > 0}>
+              <summary className="cursor-pointer text-sm font-medium">
+                Mes demandes : {result.requests.filter((r) => r.status === 'accepted').length}/
+                {result.requests.length} acceptées
+              </summary>
+              <div className="mt-2">
+                <RequestsList requests={result.requests} />
+              </div>
+            </details>
+          ) : null}
+          {result.changes.length ? (
+            <details>
+              <summary className="cursor-pointer text-sm font-medium">
+                {result.changes.length} changement{result.changes.length > 1 ? 's' : ''} depuis la v
+                {version.number - 1}
+              </summary>
+              <div className="mt-2">
+                <ChangesList changes={result.changes} />
+              </div>
+            </details>
+          ) : null}
+          <button
+            type="button"
+            onClick={onOpenAnalysis}
+            className="text-sm text-accent hover:underline"
+          >
+            Voir l’analyse complète →
+          </button>
+        </div>
+      ) : null}
+    </Card>
+  );
+};
+
+const ThreadTab = ({
+  contract,
+  analyzer,
+  onOpenAnalysis,
+}: {
+  contract: ContractView;
+  analyzer: Analyzer;
+  onOpenAnalysis: (versionId: string) => void;
+}) => {
+  const queryClient = useQueryClient();
+  const status = useQuery({ queryKey: ['status'], queryFn: api.status, staleTime: Infinity });
+  const analyses = byVersion(useAnalyses(contract.id).data);
+  const drafts = useQuery({
+    queryKey: ['drafts', contract.id],
+    queryFn: () => api.drafts(contract.id),
+  });
+  const [adding, setAdding] = useState(contract.versions.length === 0);
+  const [pending, setPending] = useState<'store' | 'analyze' | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  const add = async (input: VersionInput, action: 'store' | 'analyze') => {
+    setPending(action);
+    setError(null);
+    try {
+      const { contract: view, version } = await api.addVersion(contract.id, {
+        ...input,
+        store: action === 'store',
+      });
+      queryClient.setQueryData(['contract', contract.id], view);
+      await queryClient.invalidateQueries({ queryKey: ['contracts'] });
+      setAdding(false);
+      if (action === 'analyze') void analyzer.run(version.id);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const next = contract.versions.length + 1;
+  return (
+    <div className="space-y-3">
       <SuggestedMemories />
-      {!result ? (
-        <Empty>
-          {hasDocument
-            ? 'Pas encore d’analyse. Lance l’agent : il faut compter une à deux minutes.'
-            : 'Ajoute le PDF ou le texte du contrat dans l’onglet Document.'}
-        </Empty>
+      {adding ? (
+        <Card>
+          <CardTitle
+            action={
+              contract.versions.length ? (
+                <Button variant="ghost" onClick={() => setAdding(false)}>
+                  Annuler
+                </Button>
+              ) : null
+            }
+          >
+            {contract.versions.length ? `Nouvelle version (v${next})` : 'Le document du contrat'}
+          </CardTitle>
+          <VersionUploader
+            pending={pending}
+            canAnalyze={status.data?.agentConfigured ?? false}
+            notePlaceholder={
+              contract.versions.length
+                ? `v${next} après mes demandes sur l’exclusivité…`
+                : 'Première version reçue de la marque…'
+            }
+            onStore={(input) => void add(input, 'store')}
+            onAnalyze={(input) => void add(input, 'analyze')}
+          />
+          {next > 1 ? (
+            <p className="mt-2 text-xs text-muted">
+              Analysée, la v{next} est comparée à la v{next - 1} : l’agent dit ce qui a changé et ce
+              que sont devenues tes demandes.
+            </p>
+          ) : null}
+          <ErrorText error={error} />
+        </Card>
       ) : (
+        <Button variant="primary" onClick={() => setAdding(true)}>
+          <Plus className="size-4" /> Nouvelle version
+        </Button>
+      )}
+
+      {contract.versions.map((version) => (
+        <VersionCard
+          key={version.id}
+          contract={contract}
+          version={version}
+          analysis={analyses.get(version.id)}
+          analyzer={analyzer}
+          draftsCount={drafts.data?.filter((d) => d.versionId === version.id).length ?? 0}
+          agentConfigured={status.data?.agentConfigured ?? false}
+          archiveConfigured={status.data?.archiveConfigured ?? false}
+          onOpenAnalysis={() => onOpenAnalysis(version.id)}
+        />
+      ))}
+    </div>
+  );
+};
+
+// ── Analyse ───────────────────────────────────────────────────────────────────
+
+const SummaryTab = ({
+  contract,
+  analyzer,
+  versionId,
+  onVersion,
+}: {
+  contract: ContractView;
+  analyzer: Analyzer;
+  versionId: string;
+  onVersion: (id: string) => void;
+}) => {
+  const analyses = byVersion(useAnalyses(contract.id).data);
+  const status = useQuery({ queryKey: ['status'], queryFn: api.status, staleTime: Infinity });
+  if (contract.versions.length === 0) {
+    return <Empty>Ajoute d’abord le document dans l’onglet Versions.</Empty>;
+  }
+  const version = contract.versions.find((v) => v.id === versionId) ?? contract.versions[0]!;
+  const analysis = analyses.get(version.id);
+  const analyzing = analyzer.pending.has(version.id);
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <VersionSelect contract={contract} value={version.id} onChange={onVersion} />
+        <Button
+          variant={analysis ? 'secondary' : 'primary'}
+          onClick={() => analyzer.run(version.id)}
+          loading={analyzing}
+          disabled={!status.data?.agentConfigured}
+        >
+          {analysis ? <RefreshCw className="size-4" /> : <Sparkles className="size-4" />}
+          {analyzing
+            ? 'Lecture en cours…'
+            : analysis
+              ? 'Réanalyser'
+              : `Analyser la v${version.number}`}
+        </Button>
+      </div>
+      <ErrorText error={analyzer.errors.get(version.id)} />
+      <SuggestedMemories />
+      {analysis ? (
         <>
-          <Card className="border-accent/30">
-            <CardTitle>TL;DR</CardTitle>
-            <p className="text-[15px] leading-relaxed">{result.tldr}</p>
-            <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
-              <div>
-                <dt className="text-xs text-muted">Parties</dt>
-                <dd>{result.parties}</dd>
-              </div>
-              <div>
-                <dt className="text-xs text-muted">Rémunération</dt>
-                <dd>{result.amount}</dd>
-              </div>
-            </dl>
-          </Card>
-
-          {result.redFlags.length ? (
-            <Card>
-              <CardTitle>Signaux d’alerte</CardTitle>
-              <ul className="space-y-2">
-                {[...result.redFlags]
-                  .sort(
-                    (a, b) =>
-                      ['high', 'medium', 'low'].indexOf(a.severity) -
-                      ['high', 'medium', 'low'].indexOf(b.severity),
-                  )
-                  .map((flag, index) => (
-                    <li
-                      key={index}
-                      className={cn('rounded-lg border p-3', SEVERITY_TONES[flag.severity])}
-                    >
-                      <div className="flex items-center gap-2 text-sm font-medium">
-                        <span className={cn('size-2 rounded-full', SEVERITY_DOTS[flag.severity])} />
-                        {flag.title}
-                        <span className="ml-auto text-xs font-normal text-muted">
-                          {SEVERITY_LABELS[flag.severity]} · {flag.clause}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-sm">{flag.detail}</p>
-                    </li>
-                  ))}
-              </ul>
-            </Card>
-          ) : null}
-
-          <div className="grid gap-4 md:grid-cols-2">
-            <Card>
-              <CardTitle>À faire pour la vidéo</CardTitle>
-              <List items={result.mustDo} empty="Rien de précisé." />
-            </Card>
-            <Card>
-              <CardTitle>À ne pas faire</CardTitle>
-              <List items={result.mustNotDo} empty="Rien de précisé." />
-            </Card>
-          </div>
-
-          <div className="grid gap-4 md:grid-cols-2">
-            <Card>
-              <CardTitle>Échéances</CardTitle>
-              {result.deadlines.length ? (
-                <ul className="space-y-1.5 text-sm">
-                  {result.deadlines.map((d, index) => (
-                    <li key={index} className="flex gap-3">
-                      <span className="w-24 shrink-0 font-medium tabular-nums">
-                        {d.date ? formatDate(d.date) : '—'}
-                      </span>
-                      <span>{d.label}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-sm text-muted">Aucune échéance trouvée.</p>
-              )}
-            </Card>
-            <Card>
-              <CardTitle>Points clés</CardTitle>
-              <dl className="space-y-2 text-sm">
-                {result.keyPoints.map((p, index) => (
-                  <div key={index}>
-                    <dt className="font-medium">{p.label}</dt>
-                    <dd className="text-muted">{p.detail}</dd>
-                  </div>
-                ))}
-              </dl>
-            </Card>
-          </div>
-
-          {result.negotiationPoints.length ? (
-            <Card>
-              <CardTitle>À négocier</CardTitle>
-              <ul className="space-y-2 text-sm">
-                {result.negotiationPoints.map((p, index) => (
-                  <li key={index}>
-                    <span className="font-medium">{p.clause}</span> — {p.ask}
-                    <span className="block text-muted">{p.why}</span>
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          ) : null}
+          <p className="text-xs text-muted">
+            v{version.number} analysée le {formatDate(analysis.createdAt)} ({analysis.model})
+          </p>
+          <AnalysisView result={analysis.result} />
         </>
+      ) : (
+        <Empty>
+          {analyzing
+            ? 'L’agent lit le contrat : compte une à deux minutes.'
+            : `La v${version.number} n’a pas encore été analysée.`}
+        </Empty>
       )}
     </div>
   );
@@ -258,18 +510,24 @@ const CopyButton = ({ text }: { text: string }) => {
   );
 };
 
-const NegotiateTab = ({ contract }: { contract: ContractView }) => {
-  const analysis = useQuery({
-    queryKey: ['analysis', contract.id],
-    queryFn: () => api.analysis(contract.id),
-  });
+const NegotiateTab = ({
+  contract,
+  versionId,
+  onVersion,
+}: {
+  contract: ContractView;
+  versionId: string;
+  onVersion: (id: string) => void;
+}) => {
+  const analyses = byVersion(useAnalyses(contract.id).data);
   const drafts = useQuery({
     queryKey: ['drafts', contract.id],
     queryFn: () => api.drafts(contract.id),
   });
   const queryClient = useQueryClient();
   const invalidate = useInvalidateAgent(contract.id);
-  const points = analysis.data?.result.negotiationPoints ?? [];
+  const version = contract.versions.find((v) => v.id === versionId) ?? contract.versions[0];
+  const points = (version && analyses.get(version.id)?.result.negotiationPoints) || [];
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [instruction, setInstruction] = useState('');
   const [tone, setTone] = useState('cordial et professionnel');
@@ -278,6 +536,7 @@ const NegotiateTab = ({ contract }: { contract: ContractView }) => {
   const create = useMutation({
     mutationFn: () =>
       api.createDraft(contract.id, {
+        versionId: version!.id,
         instruction,
         tone,
         language,
@@ -285,6 +544,7 @@ const NegotiateTab = ({ contract }: { contract: ContractView }) => {
       }),
     onSuccess: async () => {
       setInstruction('');
+      setSelected(new Set());
       await queryClient.invalidateQueries({ queryKey: ['drafts', contract.id] });
       await invalidate();
     },
@@ -294,16 +554,31 @@ const NegotiateTab = ({ contract }: { contract: ContractView }) => {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['drafts', contract.id] }),
   });
 
+  if (!version) return <Empty>Ajoute d’abord le document dans l’onglet Versions.</Empty>;
+  const numberOf = new Map(contract.versions.map((v) => [v.id, v.number]));
+
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <Card className="self-start">
         <CardTitle>Préparer un message</CardTitle>
         <p className="mb-3 text-xs text-muted">
-          L’agent rédige, tu relis, tu envoies toi-même. Rien ne part d’ici.
+          L’agent rédige, tu relis, tu envoies toi-même. Rien ne part d’ici. Le message reste
+          rattaché à la version : à la suivante, l’agent vérifiera ce qu’il en est advenu.
         </p>
+        <label className="mb-3 block">
+          <Label>En réponse à</Label>
+          <VersionSelect
+            contract={contract}
+            value={version.id}
+            onChange={(id) => {
+              setSelected(new Set());
+              onVersion(id);
+            }}
+          />
+        </label>
         {points.length ? (
           <div className="mb-3 space-y-1.5">
-            <Label>Points tirés de l’analyse</Label>
+            <Label>Points tirés de l’analyse de la v{version.number}</Label>
             {points.map((p, index) => (
               <label key={index} className="flex cursor-pointer items-start gap-2 text-sm">
                 <input
@@ -325,7 +600,7 @@ const NegotiateTab = ({ contract }: { contract: ContractView }) => {
           </div>
         ) : (
           <p className="mb-3 text-sm text-muted">
-            Lance l’analyse pour obtenir des points à cocher, ou décris ta demande ci-dessous.
+            Analyse la v{version.number} pour obtenir des points à cocher, ou décris ta demande.
           </p>
         )}
         <label className="block">
@@ -372,7 +647,12 @@ const NegotiateTab = ({ contract }: { contract: ContractView }) => {
           <Card key={draft.id}>
             <div className="mb-2 flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <p className="text-xs text-muted">{formatDate(draft.createdAt)}</p>
+                <p className="text-xs text-muted">
+                  {formatDate(draft.createdAt)}
+                  {draft.versionId && numberOf.has(draft.versionId)
+                    ? ` · en réponse à la v${numberOf.get(draft.versionId)}`
+                    : ''}
+                </p>
                 <h3 className="font-medium">{draft.subject}</h3>
               </div>
               <div className="flex shrink-0">
@@ -474,111 +754,6 @@ const ChatTab = ({ contract }: { contract: ContractView }) => {
           </Button>
         </form>
       </Card>
-    </div>
-  );
-};
-
-// ── Document ──────────────────────────────────────────────────────────────────
-
-const DocumentTab = ({ contract }: { contract: ContractView }) => {
-  const queryClient = useQueryClient();
-  const refresh = (view: ContractView) => {
-    queryClient.setQueryData(['contract', contract.id], view);
-    return queryClient.invalidateQueries({ queryKey: ['contracts'] });
-  };
-  const upload = useMutation({
-    mutationFn: (file: File) => api.uploadFile(contract.id, file),
-    onSuccess: refresh,
-  });
-  const removeFile = useMutation({
-    mutationFn: () => api.removeFile(contract.id),
-    onSuccess: refresh,
-  });
-  const saveText = useMutation({
-    mutationFn: (text: string) => api.updateContract(contract.id, { text }),
-    onSuccess: refresh,
-  });
-  const [text, setText] = useState(contract.text);
-  const isPdf = contract.file?.mime === 'application/pdf';
-
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardTitle
-          action={
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm font-medium hover:bg-subtle">
-              <Upload className="size-4" /> {contract.file ? 'Remplacer' : 'Déposer un fichier'}
-              <input
-                type="file"
-                accept=".pdf,.docx,.txt,.md"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) upload.mutate(file);
-                  e.target.value = '';
-                }}
-              />
-            </label>
-          }
-        >
-          Fichier
-        </CardTitle>
-        <ErrorText error={upload.error} />
-        {contract.file ? (
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            <FileText className="size-4 text-muted" />
-            <a
-              href={api.fileUrl(contract.id, contract.documentVersion)}
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium text-accent hover:underline"
-            >
-              {contract.file.name}
-            </a>
-            <span className="text-muted">{Math.round(contract.file.size / 1024)} Ko</span>
-            <Button variant="danger" onClick={() => removeFile.mutate()}>
-              <Trash2 className="size-4" /> Retirer
-            </Button>
-          </div>
-        ) : (
-          <p className="text-sm text-muted">
-            Aucun fichier. PDF de préférence : l’agent lit la mise en page.
-          </p>
-        )}
-        {upload.isPending ? <p className="mt-2 text-sm text-muted">Envoi…</p> : null}
-      </Card>
-
-      {isPdf ? (
-        <iframe
-          title="Contrat"
-          src={api.fileUrl(contract.id, contract.documentVersion)}
-          className="h-[75vh] w-full rounded-xl border border-line bg-surface"
-        />
-      ) : (
-        <Card>
-          <CardTitle
-            action={
-              <Button
-                variant="primary"
-                disabled={text === contract.text}
-                loading={saveText.isPending}
-                onClick={() => saveText.mutate(text)}
-              >
-                Enregistrer
-              </Button>
-            }
-          >
-            Texte du contrat
-          </CardTitle>
-          <Textarea
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            className="min-h-[50vh] font-mono text-xs"
-            placeholder="Colle ici le texte du contrat (ou dépose un fichier)."
-          />
-          <ErrorText error={saveText.error} />
-        </Card>
-      )}
     </div>
   );
 };
@@ -776,17 +951,17 @@ const InfoTab = ({ contract }: { contract: ContractView }) => {
     </div>
   );
 };
-
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 export const ContractPage = () => {
   const { id = '' } = useParams();
   const [params, setParams] = useSearchParams();
   const tab = (
-    TABS.some((t) => t.id === params.get('onglet')) ? params.get('onglet') : 'resume'
+    TABS.some((t) => t.id === params.get('onglet')) ? params.get('onglet') : 'fil'
   ) as Tab;
   const queryClient = useQueryClient();
   const contract = useQuery({ queryKey: ['contract', id], queryFn: () => api.contract(id) });
+  const analyzer = useAnalyzer(id);
   const setStatus = useMutation({
     mutationFn: (status: ContractStatus) => api.updateContract(id, { status }),
     onSuccess: (view) => {
@@ -795,9 +970,28 @@ export const ContractPage = () => {
     },
   });
 
+  // Arrivée depuis « Nouveau contrat → Analyser » : l'analyse part une fois, au montage.
+  const started = useRef(false);
+  const toAnalyze = params.get('analyser');
+  useEffect(() => {
+    if (!toAnalyze || started.current) return;
+    started.current = true;
+    void analyzer.run(toAnalyze);
+    setParams({}, { replace: true });
+  }, [toAnalyze, analyzer, setParams]);
+
   if (contract.error) return <ErrorText error={contract.error} />;
   if (!contract.data) return <p className="text-sm text-muted">Chargement…</p>;
   const c = contract.data;
+  const selectedVersion = params.get('version') ?? c.summaryVersionId ?? c.versions[0]?.id ?? '';
+  const go = (next: Tab, version?: string) =>
+    setParams(
+      {
+        ...(next === 'fil' ? {} : { onglet: next }),
+        ...(version ? { version } : {}),
+      },
+      { replace: true },
+    );
 
   return (
     <div className="space-y-4">
@@ -809,6 +1003,9 @@ export const ContractPage = () => {
           <h1 className="text-2xl font-semibold tracking-tight">{c.title}</h1>
           <p className="text-sm text-muted">
             {c.brandName || 'Marque non précisée'} · {formatEuros(c.amountCents)}
+            {c.versions.length
+              ? ` · ${c.versions.length} version${c.versions.length > 1 ? 's' : ''}`
+              : ''}
             {c.endDate ? ` · jusqu’au ${formatDate(c.endDate)}` : ''}
           </p>
         </div>
@@ -818,6 +1015,7 @@ export const ContractPage = () => {
             value={c.status}
             onChange={(e) => setStatus.mutate(e.target.value as ContractStatus)}
             className="w-auto"
+            title="Terminé ou Abandonné : la copie NAS passe dans Archives"
           >
             {CONTRACT_STATUSES.map((s) => (
               <option key={s} value={s}>
@@ -833,9 +1031,7 @@ export const ContractPage = () => {
           <button
             key={tabId}
             type="button"
-            onClick={() =>
-              setParams(tabId === 'resume' ? {} : { onglet: tabId }, { replace: true })
-            }
+            onClick={() => go(tabId, params.get('version') ?? undefined)}
             className={cn(
               '-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm font-medium whitespace-nowrap',
               tab === tabId
@@ -844,14 +1040,36 @@ export const ContractPage = () => {
             )}
           >
             <Icon className="size-4" /> {label}
+            {tabId === 'resume' && analyzer.pending.size ? (
+              <RefreshCw className="size-3 animate-spin text-accent" />
+            ) : null}
           </button>
         ))}
       </nav>
 
-      {tab === 'resume' ? <SummaryTab contract={c} /> : null}
-      {tab === 'negocier' ? <NegotiateTab contract={c} /> : null}
+      {tab === 'fil' ? (
+        <ThreadTab
+          contract={c}
+          analyzer={analyzer}
+          onOpenAnalysis={(versionId) => go('resume', versionId)}
+        />
+      ) : null}
+      {tab === 'resume' ? (
+        <SummaryTab
+          contract={c}
+          analyzer={analyzer}
+          versionId={selectedVersion}
+          onVersion={(versionId) => go('resume', versionId)}
+        />
+      ) : null}
+      {tab === 'negocier' ? (
+        <NegotiateTab
+          contract={c}
+          versionId={params.get('version') ?? c.versions[0]?.id ?? ''}
+          onVersion={(versionId) => go('negocier', versionId)}
+        />
+      ) : null}
       {tab === 'discussion' ? <ChatTab contract={c} /> : null}
-      {tab === 'document' ? <DocumentTab key={c.documentVersion} contract={c} /> : null}
       {tab === 'infos' ? <InfoTab key={c.updatedAt} contract={c} /> : null}
     </div>
   );

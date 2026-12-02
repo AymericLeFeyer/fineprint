@@ -6,6 +6,8 @@ import type {
   AnalysisResult,
   ChatMessage,
   Contract,
+  ContractVersion,
+  Draft,
   Memory,
   MemoryKind,
   Profile,
@@ -100,45 +102,63 @@ const contractHeader = (contract: Contract): string =>
     .join('\n');
 
 /**
- * Le document lui-même. Un PDF part en bloc `document` (Claude lit la mise en page), le
- * texte extrait ou collé part entre balises. Marqué pour le cache : la discussion relit le
- * même contrat à chaque question.
+ * Le document d'une version. Un PDF part en bloc `document` (Claude lit la mise en page), le
+ * texte extrait ou collé part entre balises. Le dernier bloc du message porte le cache : la
+ * discussion relit la même version à chaque question.
  */
-const documentBlocks = (contract: Contract): ContentBlock[] => {
-  const blocks: (Anthropic.Beta.BetaRequestDocumentBlock | Anthropic.Beta.BetaTextBlockParam)[] =
-    [];
-  if (contract.file?.mime === 'application/pdf') {
-    const data = readFile(contract.id);
+const documentBlocks = (version: ContractVersion, label: string): ContentBlock[] => {
+  const blocks: (Anthropic.Beta.BetaRequestDocumentBlock | Anthropic.Beta.BetaTextBlockParam)[] = [
+    { type: 'text', text: `${label}${version.note ? ` — ma note : ${version.note}` : ''}` },
+  ];
+  let hasContent = false;
+  if (version.file?.mime === 'application/pdf') {
+    const data = readFile(version.id);
     if (data) {
+      hasContent = true;
       blocks.push({
         type: 'document',
         source: { type: 'base64', media_type: 'application/pdf', data: data.toString('base64') },
-        title: contract.file.name,
+        title: `v${version.number} — ${version.file.name}`,
       });
     }
   }
-  if (contract.text.trim()) {
-    blocks.push({ type: 'text', text: `<contrat>\n${contract.text}\n</contrat>` });
+  if (version.text.trim()) {
+    hasContent = true;
+    blocks.push({
+      type: 'text',
+      text: `<contrat version="${version.number}">\n${version.text}\n</contrat>`,
+    });
   }
-  if (blocks.length === 0) {
-    throw badRequest(
-      'Ce contrat n’a ni fichier ni texte : ajoute le document avant de lancer l’agent.',
-    );
-  }
-  const last = blocks[blocks.length - 1]!;
+  if (!hasContent)
+    throw badRequest(`La version ${version.number} n’a ni fichier ni texte lisible.`);
+  return blocks;
+};
+
+const withCache = (blocks: ContentBlock[]): ContentBlock[] => {
+  const last = blocks[blocks.length - 1] as { cache_control?: unknown };
   last.cache_control = { type: 'ephemeral' };
   return blocks;
 };
 
-const analysisContext = (analysis: Analysis | null): string => {
+const analysisContext = (
+  analysis: Analysis | null,
+  label = 'Mon analyse de cette version',
+): string => {
   if (!analysis) return '';
   const r = analysis.result;
-  return `\n\nMon analyse précédente de ce contrat :\nTL;DR : ${r.tldr}\nPoints à négocier :\n${r.negotiationPoints
+  return `\n\n${label} :\nTL;DR : ${r.tldr}\nPoints à négocier :\n${r.negotiationPoints
     .map((p) => `- ${p.clause} : ${p.ask} (${p.why})`)
     .join(
       '\n',
     )}\nSignaux d'alerte :\n${r.redFlags.map((f) => `- [${f.severity}] ${f.title} : ${f.detail}`).join('\n')}`;
 };
+
+/** Ce que j'ai déjà demandé à la marque sur la version précédente. */
+export interface PreviousRound {
+  version: ContractVersion;
+  analysis: Analysis | null;
+  drafts: Draft[];
+}
 
 export class ContractAgent {
   private client: Anthropic | null = null;
@@ -207,9 +227,36 @@ export class ContractAgent {
   }
 
   /** Lecture complète : TL;DR, obligations, échéances, alertes, points à négocier. */
-  analyze(contract: Contract, context: AgentContext, today: string): Promise<AnalysisResult> {
+  analyze(
+    contract: Contract,
+    version: ContractVersion,
+    previous: PreviousRound | null,
+    context: AgentContext,
+    today: string,
+  ): Promise<AnalysisResult> {
+    const comparison = previous
+      ? `
+C'est la version ${version.number}. La version ${previous.version.number} est jointe juste avant, pour comparer.${analysisContext(previous.analysis, `Mon analyse de la version ${previous.version.number}`)}
+${
+  previous.drafts.length
+    ? `Ce que j'ai demandé à la marque sur la version ${previous.version.number} (mes messages) :
+${previous.drafts
+  .map(
+    (d) => `--- ${d.subject}
+${d.body}`,
+  )
+  .join('\n\n')}`
+    : "Je n'ai pas préparé de message ici pour la version précédente : déduis mes demandes de l'analyse précédente."
+}
+
+En plus de l'analyse complète de la NOUVELLE version :
+- "changes" : chaque modification entre les deux versions (clause, avant, après, ton avis en une phrase : en ma faveur, neutre, en ma défaveur, et pourquoi). Ne liste pas les changements purement cosmétiques.
+- "requests" : pour chacune de mes demandes, son sort dans la nouvelle version — "accepted", "partial", "refused" (la clause a bougé dans l'autre sens ou est maintenue malgré la demande) ou "not_addressed" — avec le détail.
+- "negotiationPoints" : seulement ce qui reste à obtenir dans cette version.`
+      : `
+C'est la première version que je reçois : "changes" et "requests" sont des listes vides.`;
     const instructions = `${contractHeader(contract)}
-Aujourd'hui : ${today}.
+Aujourd'hui : ${today}.${comparison}
 
 Lis ce contrat en entier, annexes comprises, et rends :
 - "tldr" : 3 à 5 phrases, ce que je dois retenir avant de tourner et de signer.
@@ -222,14 +269,18 @@ Lis ce contrat en entier, annexes comprises, et rends :
 - "redFlags" : les clauses risquées ou contraires à mes attentes, avec leur gravité (high = je ne devrais pas signer en l'état ; medium = à négocier ; low = à surveiller) et la clause concernée.
 - "negotiationPoints" : les modifications que je devrais demander, formulées comme une demande précise, avec la raison.
 - "memorySuggestions" : voir les règles.`;
+    const documents = [
+      ...(previous
+        ? documentBlocks(
+            previous.version,
+            `=== Version précédente (v${previous.version.number}) ===`,
+          )
+        : []),
+      ...withCache(documentBlocks(version, `=== Version à analyser (v${version.number}) ===`)),
+    ];
     return this.ask(
       context,
-      [
-        {
-          role: 'user',
-          content: [...documentBlocks(contract), { type: 'text', text: instructions }],
-        },
-      ],
+      [{ role: 'user', content: [...documents, { type: 'text', text: instructions }] }],
       ANALYSIS_SCHEMA,
       analysisZ,
       'high',
@@ -239,13 +290,14 @@ Lis ce contrat en entier, annexes comprises, et rends :
   /** Un message à envoyer à la marque. L'agent rédige, il n'envoie jamais rien. */
   draft(
     contract: Contract,
+    version: ContractVersion,
     context: AgentContext,
     analysis: Analysis | null,
     input: { instruction: string; points: string[]; tone: string; language: string },
   ) {
     const instructions = `${contractHeader(contract)}${analysisContext(analysis)}
 
-Rédige le message que j'enverrai à mon contact chez la marque pour demander des modifications au contrat.
+Rédige le message que j'enverrai à mon contact chez la marque pour demander des modifications à la version ${version.number} du contrat.
 ${input.points.length ? `Points à demander :\n${input.points.map((p) => `- ${p}`).join('\n')}` : ''}
 ${input.instruction ? `Mes indications : ${input.instruction}` : ''}
 Ton : ${input.tone}. Langue : ${input.language}.
@@ -256,7 +308,10 @@ Règles du message : une salutation, puis chaque demande clairement identifiée 
       [
         {
           role: 'user',
-          content: [...documentBlocks(contract), { type: 'text', text: instructions }],
+          content: [
+            ...withCache(documentBlocks(version, `=== Version ${version.number} ===`)),
+            { type: 'text', text: instructions },
+          ],
         },
       ],
       DRAFT_SCHEMA,
@@ -268,6 +323,8 @@ Règles du message : une salutation, puis chaque demande clairement identifiée 
   /** Une question libre sur le contrat, avec l'historique de la discussion. */
   chat(
     contract: Contract,
+    version: ContractVersion,
+    versionCount: number,
     context: AgentContext,
     analysis: Analysis | null,
     history: ChatMessage[],
@@ -275,10 +332,16 @@ Règles du message : une salutation, puis chaque demande clairement identifiée 
   ) {
     const intro: ContentBlock = {
       type: 'text',
-      text: `${contractHeader(contract)}${analysisContext(analysis)}\n\nJe vais te poser des questions sur ce contrat. Réponds dans "answer" en texte simple (listes à tirets permises), concis, en citant les clauses. Si je t'exprime une préférence durable, propose-la dans "memorySuggestions".`,
+      text: `${contractHeader(contract)}${analysisContext(analysis)}\n\nC'est la version ${version.number}${versionCount > 1 ? ` (sur ${versionCount} reçues ; c'est la plus récente)` : ''}. Je vais te poser des questions sur ce contrat. Réponds dans "answer" en texte simple (listes à tirets permises), concis, en citant les clauses. Si je t'exprime une préférence durable, propose-la dans "memorySuggestions".`,
     };
     const messages: MessageParam[] = [
-      { role: 'user', content: [...documentBlocks(contract), intro] },
+      {
+        role: 'user',
+        content: [
+          ...withCache(documentBlocks(version, `=== Version ${version.number} ===`)),
+          intro,
+        ],
+      },
       { role: 'assistant', content: 'Bien reçu, j’ai lu le contrat. Je t’écoute.' },
       ...history.slice(-20).map((m) => ({ role: m.role, content: m.content })),
       { role: 'user', content: question },

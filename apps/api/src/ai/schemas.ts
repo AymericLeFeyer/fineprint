@@ -32,6 +32,8 @@ export const ANALYSIS_SCHEMA = {
     'deadlines',
     'redFlags',
     'negotiationPoints',
+    'changes',
+    'requests',
     'memorySuggestions',
   ],
   properties: {
@@ -88,6 +90,33 @@ export const ANALYSIS_SCHEMA = {
         },
       },
     },
+    changes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['clause', 'before', 'after', 'assessment'],
+        properties: {
+          clause: { type: 'string' },
+          before: { type: 'string' },
+          after: { type: 'string' },
+          assessment: { type: 'string' },
+        },
+      },
+    },
+    requests: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['request', 'status', 'detail'],
+        properties: {
+          request: { type: 'string' },
+          status: { type: 'string', enum: ['accepted', 'partial', 'refused', 'not_addressed'] },
+          detail: { type: 'string' },
+        },
+      },
+    },
     memorySuggestions: { type: 'array', items: memorySuggestion },
   },
 } as const;
@@ -120,6 +149,16 @@ export const analysisZ = z.object({
     }),
   ),
   negotiationPoints: z.array(z.object({ clause: z.string(), ask: z.string(), why: z.string() })),
+  changes: z.array(
+    z.object({ clause: z.string(), before: z.string(), after: z.string(), assessment: z.string() }),
+  ),
+  requests: z.array(
+    z.object({
+      request: z.string(),
+      status: z.enum(['accepted', 'partial', 'refused', 'not_addressed']),
+      detail: z.string(),
+    }),
+  ),
   memorySuggestions: z.array(memorySuggestionZ),
 });
 

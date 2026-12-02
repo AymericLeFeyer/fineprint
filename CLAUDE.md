@@ -9,14 +9,14 @@ j'attends d'un contrat. Chaque contrat se lie à des **sponsos du Creator Studio
 
 ## Stack
 
-| Élément  | Choix                                                                         |
-| -------- | ----------------------------------------------------------------------------- |
-| Monorepo | npm workspaces (`apps/api`, `apps/web`)                                       |
-| API      | Node 24 + Express 5, TypeScript **exécuté nativement** (type stripping)       |
-| Base     | SQLite via `node:sqlite`, fichiers sur disque (`DATA_DIR/files/<contractId>`) |
-| IA       | Claude (`@anthropic-ai/sdk`), `claude-opus-5-5`, sorties structurées          |
-| Front    | React 19 + Vite + Tailwind v4 + TanStack Query, composants maison (`ui.tsx`)  |
-| Image    | **une seule** : l'API sert le front construit (`WEB_DIST`)                    |
+| Élément  | Choix                                                                        |
+| -------- | ---------------------------------------------------------------------------- |
+| Monorepo | npm workspaces (`apps/api`, `apps/web`)                                      |
+| API      | Node 24 + Express 5, TypeScript **exécuté nativement** (type stripping)      |
+| Base     | SQLite via `node:sqlite`, fichiers sur disque (`DATA_DIR/files/<versionId>`) |
+| IA       | Claude (`@anthropic-ai/sdk`), `claude-opus-5-5`, sorties structurées         |
+| Front    | React 19 + Vite + Tailwind v4 + TanStack Query, composants maison (`ui.tsx`) |
+| Image    | **une seule** : l'API sert le front construit (`WEB_DIST`)                   |
 
 ```bash
 npm install
@@ -40,19 +40,71 @@ dans les écritures). Les types du front (`apps/web/src/lib/types.ts`) **dupliqu
 | `api/src/documents.ts`  | Fichiers : PDF gardé tel quel, `.docx` → texte (mammoth), `.txt`/`.md` |
 | `api/src/ai/agent.ts`   | Prompts, appel à Claude, mémoire injectée                              |
 | `api/src/ai/schemas.ts` | JSON Schema des sorties + revalidation zod                             |
-| `api/src/studio.ts`     | Lecture des sponsos du studio                                          |
+| `api/src/studio.ts`     | Lecture des sponsos et de la fiche société du studio                   |
+| `api/src/archive.ts`    | Copie NAS des versions stockées, rangement, sauvegarde de la base      |
 | `api/src/routes.ts`     | Toutes les routes                                                      |
+
+## Un contrat est un fil de versions
+
+`contract_versions` (migration 3) : v1, v2… dans l'ordre de réception, **rien n'est jamais
+écrasé**. Chaque version porte son fichier (`files/<versionId>`) ou un texte collé, et une
+note. À chaque dépôt, deux gestes (`VersionUploader`, écran Versions et « Nouveau
+contrat ») :
+
+- **Analyser** : l'agent lit la version. À partir de la v2, il reçoit aussi la version
+  précédente, son analyse et **les messages que j'ai préparés en réponse** (`drafts.version_id`),
+  et remplit `changes` (ce qui a bougé, son avis) et `requests` (le sort de chaque demande :
+  `accepted | partial | refused | not_addressed`). `negotiationPoints` ne garde que ce qui
+  reste à obtenir.
+- **Stocker** (`stored_at`) : la version fait référence et part sur le NAS. La **référence**
+  est la version stockée la plus récente (`referenceVersionId`) ; le TL;DR qui fait foi
+  (liste, studio) est celui de la référence, sinon de la version analysée la plus récente
+  (`summaryVersionId`). Retirer le statut de référence ne retire rien du NAS.
+
+Un message préparé reste rattaché à la version à laquelle il répond : c'est ce qui permet à
+l'analyse suivante de dire ce qu'il en est advenu. La discussion porte sur la version la plus
+récente.
+
+La migration 3 a fait de chaque document existant la v1 de son contrat (fichier déplacé de
+`files/<contrat>` à `files/<version>` par `moveLegacyFiles`, au démarrage, idempotent). Les
+colonnes `file_*`, `text` et `file_version` de `contracts` sont mortes.
+
+## La copie sur le NAS
+
+`ARCHIVE_DIR` (absent = désactivée), monté depuis `/mnt/nas/Contrats` du homelab (partage
+SMB du Synology, monté sur l'hôte Proxmox puis passé au LXC `docker` en `mp0` : un LXC non
+privilégié ne peut pas monter de partage lui-même). Rangement :
+
+```
+Contrats/
+  X-Sense — 2026-12-02 Vidéo dédiée — v2.pdf         ← contrats en cours, à la racine
+  X-Sense — 2026-12-02 Vidéo dédiée — v2 — TL;DR.md
+  Archives/
+    X-Sense/…                                        ← « Terminé » ou « Abandonné »
+    _sauvegardes/fineprint-AAAA-MM-JJ.db             ← la base, une par jour, 14 gardées
+```
+
+- Seules les versions **stockées** y vont ; le TL;DR est réécrit à chaque analyse d'une
+  version stockée. Écriture en `.partiel` puis renommage ; jamais d'écrasement (« (2) »).
+- Passer un contrat en Terminé / Abandonné **déplace** ses fichiers dans
+  `Archives/<Marque>/`, le repasser en cours les ramène (`relocateArchive`, par préfixe
+  `Marque — date Titre`). Renommer un contrat ou sa marque après coup laisse les anciens
+  fichiers sous l'ancien nom.
+- Un NAS injoignable ne fait **jamais** échouer un stockage : l'erreur reste sur la version
+  (`archive_error`), « Réessayer » rejoue. La sauvegarde de la base (`VACUUM INTO` en local,
+  puis copie) tourne au démarrage puis toutes les 24 h.
+- **La base ne vit pas sur le NAS** : SQLite gère mal les verrous sur un partage réseau.
 
 ## L'agent
 
 Trois gestes, tous en **sorties structurées** (`output_config.format`) revalidées par zod,
 avec `fallbacks: 'default'` (repli serveur sur refus) :
 
-- **Analyser** (`POST /contracts/:id/analysis`, effort `high`) → `AnalysisResult` : `tldr`,
-  `parties`, `amount`, `mustDo`, `mustNotDo`, `keyPoints`, `deadlines`, `redFlags`
-  (`high | medium | low`), `negotiationPoints`, `memorySuggestions`. Chaque analyse est
-  gardée ; la dernière fait foi. Elle retient `documentVersion` : changer le fichier ou le
-  texte la marque **périmée** (`analysisStale`).
+- **Analyser** une version (`POST /contracts/:id/versions/:versionId/analysis`, effort
+  `high`) → `AnalysisResult` : `tldr`, `parties`, `amount`, `mustDo`, `mustNotDo`,
+  `keyPoints`, `deadlines`, `redFlags` (`high | medium | low`), `negotiationPoints`,
+  `changes`, `requests`, `memorySuggestions`. Chaque analyse est gardée ; la dernière de la
+  version fait foi.
 - **Rédiger un message** (`POST /contracts/:id/drafts`) : points cochés de l'analyse +
   indications libres, ton, langue → `{ subject, body }`. **Rien n'est jamais envoyé** :
   l'écran propose de copier.
@@ -60,8 +112,8 @@ avec `fallbacks: 'default'` (repli serveur sur refus) :
   question n'est écrite qu'**après** la réponse : un échec ne laisse pas de tour orphelin.
 
 Le document part **en bloc `document`** pour un PDF (Claude lit la mise en page, les
-annexes scannées), en texte entre `<contrat>` sinon, et porte un `cache_control` : la
-discussion relit le même contrat à chaque question.
+annexes scannées), en texte entre `<contrat>` sinon, précédé d'un libellé de version ; le
+dernier bloc porte un `cache_control` : la discussion relit la même version à chaque question.
 
 ### La mémoire
 
@@ -111,28 +163,32 @@ suivraient pas le thème. Les badges colorés portent leur variante `dark:`. Un 
 Base `/api`. Erreurs `{ error, code, details? }` : 422 validation, 400/404/409 métier, 502 IA
 ou studio.
 
-| Méthode                | Route                                        | Rôle                                                           |
-| ---------------------- | -------------------------------------------- | -------------------------------------------------------------- |
-| `GET`                  | `/status`                                    | Agent configuré, modèle, adresse du studio                     |
-| `GET`/`POST`           | `/contracts`                                 | Liste (`ContractView`) / création                              |
-| `GET`/`PATCH`/`DELETE` | `/contracts/:id`                             | Un contrat. `text` modifié = nouvelle version du document      |
-| `PUT`                  | `/contracts/:id/file`                        | Corps brut, `X-File-Name` encodé. PDF, .docx, .txt, .md, 30 Mo |
-| `GET`/`DELETE`         | `/contracts/:id/file`                        | Le fichier (PDF `inline`) / le retirer                         |
-| `GET`/`POST`           | `/contracts/:id/analysis`                    | Dernière analyse / analyser (`?today=` jour local)             |
-| `GET`/`POST`           | `/contracts/:id/drafts`                      | Messages préparés / rédiger                                    |
-| `DELETE`               | `/contracts/:id/drafts/:draftId`             | Supprimer un message                                           |
-| `GET`/`POST`/`DELETE`  | `/contracts/:id/chat`                        | Discussion                                                     |
-| `GET`/`POST`           | `/memories`                                  | `?status=` / ajouter (manuel, actif)                           |
-| `PATCH`/`DELETE`       | `/memories/:id`                              | Texte, nature, statut (retenir, écarter)                       |
-| `GET`                  | `/studio/sponsorships`                       | Sponsos du studio                                              |
-| `PUT`/`DELETE`         | `/contracts/:id/sponsorships/:sponsorshipId` | Lier / délier                                                  |
-| `GET`                  | `/studio/sponsorships/:id/brief`             | **Clé requise.** Ce que lit le studio                          |
+| Méthode                | Route                                         | Rôle                                                                      |
+| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------- |
+| `GET`                  | `/status`                                     | Agent configuré, modèle, studio, NAS                                      |
+| `GET`/`POST`           | `/contracts`                                  | Liste (`ContractView`) / création (sans document)                         |
+| `GET`/`PATCH`/`DELETE` | `/contracts/:id`                              | Un contrat. Changer `status` range ses fichiers NAS                       |
+| `POST`                 | `/contracts/:id/versions`                     | Corps brut ; `X-File-Name`, `X-Version-Note`, `X-Pasted: 1`, `X-Store: 1` |
+| `GET`                  | `/contracts/:id/versions/:versionId/file`     | Le fichier (PDF `inline`)                                                 |
+| `PATCH`/`DELETE`       | `/contracts/:id/versions/:versionId`          | Note / supprimer la version                                               |
+| `POST`/`DELETE`        | `/contracts/:id/versions/:versionId/store`    | Stocker (référence + NAS) / retirer la référence                          |
+| `POST`                 | `/contracts/:id/versions/:versionId/analysis` | Analyser (`?today=` jour local), compare à la précédente                  |
+| `GET`                  | `/contracts/:id/analyses`                     | La dernière analyse de chaque version                                     |
+| `GET`/`POST`           | `/contracts/:id/drafts`                       | Messages / rédiger (`versionId`, défaut : la plus récente)                |
+| `DELETE`               | `/contracts/:id/drafts/:draftId`              | Supprimer un message                                                      |
+| `GET`/`POST`/`DELETE`  | `/contracts/:id/chat`                         | Discussion                                                                |
+| `GET`/`POST`           | `/memories`                                   | `?status=` / ajouter (manuel, actif)                                      |
+| `PATCH`/`DELETE`       | `/memories/:id`                               | Texte, nature, statut (retenir, écarter)                                  |
+| `GET`                  | `/studio/sponsorships`                        | Sponsos du studio                                                         |
+| `PUT`/`DELETE`         | `/contracts/:id/sponsorships/:sponsorshipId`  | Lier / délier                                                             |
+| `GET`                  | `/studio/sponsorships/:id/brief`              | **Clé requise.** Ce que lit le studio                                     |
 
 ## Déploiement
 
 `release.yml` (appelle `ci.yml`) publie `ghcr.io/aymericlefeyer/fineprint` (`latest` +
 `main-<sha>`) à chaque push sur `main`. Stack Dockhand **`fineprint`** (Homelab), image
-unique, volume `fineprint-data` → `/data`, port hôte **3010**. On pousse avec
+unique, volume `fineprint-data` → `/data`, `/mnt/nas/Contrats` → `/archive`
+(`ARCHIVE_DIR`), port hôte **3010**. On pousse avec
 `~/.claude/bin/ship ~/Git/fineprint`.
 
 Variables (Dockhand) : `ANTHROPIC_API_KEY` (secret), `FINEPRINT_MODEL`, `PUBLIC_URL`

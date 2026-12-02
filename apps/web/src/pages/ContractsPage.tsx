@@ -1,54 +1,51 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Link2, Plus, Sparkles, Upload } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertTriangle, Link2, Plus, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import {
-  Badge,
-  Button,
-  Card,
-  Empty,
-  ErrorText,
-  Input,
-  Label,
-  Modal,
-  Textarea,
-} from '../components/ui.tsx';
+import { VersionUploader, type VersionInput } from '../components/VersionUploader.tsx';
+import { Badge, Button, Card, Empty, ErrorText, Input, Label, Modal } from '../components/ui.tsx';
 import { api } from '../lib/api.ts';
 import { STATUS_LABELS, STATUS_TONES, formatDate, formatEuros } from '../lib/labels.ts';
 
+/**
+ * Nouveau contrat : titre, marque, puis le document et le même choix qu'à chaque version —
+ * Stocker ou Analyser. L'analyse démarre sur la fiche (`?analyser=`), où l'on suit sa
+ * progression.
+ */
 const NewContractDialog = ({ open, onClose }: { open: boolean; onClose: () => void }) => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const status = useQuery({ queryKey: ['status'], queryFn: api.status, staleTime: Infinity });
   const [title, setTitle] = useState('');
   const [brandName, setBrandName] = useState('');
-  const [file, setFile] = useState<File | null>(null);
-  const [text, setText] = useState('');
+  const [pending, setPending] = useState<'store' | 'analyze' | null>(null);
+  const [error, setError] = useState<unknown>(null);
 
-  const create = useMutation({
-    mutationFn: async () => {
+  const create = async (input: VersionInput, action: 'store' | 'analyze') => {
+    setPending(action);
+    setError(null);
+    try {
       const contract = await api.createContract({
-        title: title.trim() || file?.name.replace(/\.[^.]+$/, '') || 'Contrat',
+        title: title.trim() || input.file?.name.replace(/\.[^.]+$/, '') || 'Contrat',
         brandName: brandName.trim(),
-        text: file ? undefined : text,
       });
-      return file ? api.uploadFile(contract.id, file) : contract;
-    },
-    onSuccess: async (contract) => {
+      const { version } = await api.addVersion(contract.id, {
+        ...input,
+        store: action === 'store',
+      });
       await queryClient.invalidateQueries({ queryKey: ['contracts'] });
       onClose();
-      navigate(`/contrats/${contract.id}`);
-    },
-  });
+      navigate(`/contrats/${contract.id}${action === 'analyze' ? `?analyser=${version.id}` : ''}`);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setPending(null);
+    }
+  };
 
   return (
     <Modal open={open} onClose={onClose} title="Nouveau contrat">
-      <form
-        className="space-y-3"
-        onSubmit={(event) => {
-          event.preventDefault();
-          create.mutate();
-        }}
-      >
+      <div className="space-y-3">
         <label className="block">
           <Label>Titre</Label>
           <Input
@@ -62,32 +59,20 @@ const NewContractDialog = ({ open, onClose }: { open: boolean; onClose: () => vo
           <Label>Marque</Label>
           <Input value={brandName} onChange={(e) => setBrandName(e.target.value)} />
         </label>
-        <label className="block">
-          <Label hint="PDF, Word, .txt ou .md — 30 Mo max">Document</Label>
-          <div className="flex items-center gap-2 rounded-lg border border-dashed border-line px-3 py-3 text-sm">
-            <Upload className="size-4 text-muted" />
-            <input
-              type="file"
-              accept=".pdf,.docx,.txt,.md"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-              className="text-sm"
-            />
-          </div>
-        </label>
-        {!file ? (
-          <label className="block">
-            <Label>… ou colle le texte du contrat</Label>
-            <Textarea value={text} onChange={(e) => setText(e.target.value)} rows={5} />
-          </label>
-        ) : null}
-        <ErrorText error={create.error} />
-        <div className="flex justify-end gap-2 pt-2">
-          <Button onClick={onClose}>Annuler</Button>
-          <Button type="submit" variant="primary" loading={create.isPending}>
-            Créer
+        <VersionUploader
+          pending={pending}
+          canAnalyze={status.data?.agentConfigured ?? false}
+          notePlaceholder="Première version reçue de la marque…"
+          onStore={(input) => void create(input, 'store')}
+          onAnalyze={(input) => void create(input, 'analyze')}
+        />
+        <ErrorText error={error} />
+        <div className="flex justify-start border-t border-line pt-3">
+          <Button variant="ghost" onClick={onClose}>
+            Annuler
           </Button>
         </div>
-      </form>
+      </div>
     </Modal>
   );
 };
@@ -143,12 +128,17 @@ export const ContractsPage = () => {
                     {contract.redFlagsHigh > 1 ? 's' : ''}
                   </Badge>
                 ) : null}
+                {contract.versions.length ? (
+                  <Badge className="bg-subtle">
+                    v{contract.versions[0]!.number}
+                    {contract.referenceVersionId
+                      ? ` · référence v${contract.versions.find((v) => v.id === contract.referenceVersionId)?.number}`
+                      : ' · rien de stocké'}
+                  </Badge>
+                ) : null}
                 {contract.analyzedAt ? (
-                  <Badge className={contract.analysisStale ? 'bg-warn/15' : 'bg-subtle'}>
-                    <Sparkles className="size-3" />
-                    {contract.analysisStale
-                      ? 'Analyse périmée'
-                      : `Analysé le ${formatDate(contract.analyzedAt)}`}
+                  <Badge className="bg-subtle">
+                    <Sparkles className="size-3" /> Analysé le {formatDate(contract.analyzedAt)}
                   </Badge>
                 ) : null}
                 {contract.sponsorships.map((s) => (

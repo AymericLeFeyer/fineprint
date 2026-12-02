@@ -1,4 +1,4 @@
-import type { ContractStatus, MemoryKind, Severity } from './types.ts';
+import type { ContractStatus, MemoryKind, RequestStatus, Severity } from './types.ts';
 
 export const STATUS_LABELS: Record<ContractStatus, string> = {
   draft: 'Brouillon',
@@ -62,3 +62,17 @@ export const formatEuros = (cents: number | null): string =>
   cents == null
     ? '—'
     : (cents / 100).toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' });
+
+export const REQUEST_LABELS: Record<RequestStatus, string> = {
+  accepted: 'Acceptée',
+  partial: 'En partie',
+  refused: 'Refusée',
+  not_addressed: 'Ignorée',
+};
+
+export const REQUEST_TONES: Record<RequestStatus, string> = {
+  accepted: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-400/15 dark:text-emerald-300',
+  partial: 'bg-amber-100 text-amber-800 dark:bg-amber-400/15 dark:text-amber-300',
+  refused: 'bg-danger/10 text-danger',
+  not_addressed: 'bg-subtle text-muted',
+};

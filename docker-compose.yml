@@ -10,8 +10,11 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:-}
       STUDIO_URL: ${STUDIO_URL:-https://aylabs-creator-studio.lefeyer.fr}
       STUDIO_API_KEY: ${STUDIO_API_KEY:-}
+      ARCHIVE_DIR: /archive
     volumes:
       - fineprint-data:/data
+      # Partage du NAS monté sur le homelab : copies des versions stockées, sauvegardes.
+      - /mnt/nas/Contrats:/archive
 
 volumes:
   fineprint-data:

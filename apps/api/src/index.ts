@@ -2,13 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type ErrorRequestHandler } from 'express';
 import { ZodError } from 'zod';
+import { scheduleBackups } from './archive.ts';
 import { config } from './config.ts';
 import { openDatabase } from './db.ts';
 import { AppError } from './errors.ts';
 import { createRouter } from './routes.ts';
 import { Store } from './store.ts';
 
-const store = new Store(openDatabase());
+const db = openDatabase();
+const store = new Store(db);
+scheduleBackups(db);
 const app = express();
 
 app.get('/health', (_req, res) => {

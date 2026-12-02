@@ -31,21 +31,41 @@ export interface Contract {
   startDate: string | null;
   endDate: string | null;
   notes: string;
-  /** Texte collé ou extrait d'un .docx / .txt. Vide pour un PDF : le PDF part tel quel. */
-  text: string;
-  file: { name: string; mime: string; size: number } | null;
-  /** Monte à chaque changement de fichier ou de texte : c'est ce qui périme une analyse. */
-  documentVersion: number;
   createdAt: string;
   updatedAt: string;
 }
 
+/**
+ * Une version du document : la v1 reçue, la v2 corrigée par la marque… Chaque dépôt en
+ * crée une, rien n'est écrasé. « Stocker » une version en fait la référence et la copie sur
+ * le NAS ; la référence est la plus récente version stockée.
+ */
+export interface ContractVersion {
+  id: string;
+  contractId: string;
+  number: number;
+  /** `null` pour un texte collé. */
+  file: { name: string; mime: string; size: number } | null;
+  /** Texte collé ou extrait d'un .docx / .txt. Vide pour un PDF : le PDF part tel quel. */
+  text: string;
+  /** Ce qui accompagne la version (« v2 après mes demandes sur l'exclusivité »). */
+  note: string;
+  storedAt: string | null;
+  /** La copie NAS, posée au stockage. */
+  archive: { path: string | null; error: string | null };
+  analyzedAt: string | null;
+  createdAt: string;
+}
+
 export interface ContractView extends Contract {
   sponsorships: LinkedSponsorship[];
-  /** Date de la dernière analyse, `null` si jamais analysé. */
+  /** Du plus récent au plus ancien. */
+  versions: ContractVersion[];
+  /** La version stockée la plus récente, `null` si aucune ne l'est encore. */
+  referenceVersionId: string | null;
+  /** L'analyse qui fait foi : celle de la référence, sinon de la version analysée la plus récente. */
+  summaryVersionId: string | null;
   analyzedAt: string | null;
-  /** La dernière analyse porte sur une version antérieure du document. */
-  analysisStale: boolean;
   tldr: string | null;
   redFlagsHigh: number;
 }
@@ -62,14 +82,20 @@ export interface AnalysisResult {
   deadlines: { date: string | null; label: string }[];
   redFlags: { severity: Severity; title: string; detail: string; clause: string }[];
   negotiationPoints: { clause: string; ask: string; why: string }[];
+  /** Ce qui a changé depuis la version précédente (vide pour une v1). */
+  changes: { clause: string; before: string; after: string; assessment: string }[];
+  /** Le sort de mes demandes faites sur la version précédente (vide pour une v1). */
+  requests: { request: string; status: RequestStatus; detail: string }[];
   memorySuggestions: { kind: MemoryKind; text: string }[];
 }
+
+export type RequestStatus = 'accepted' | 'partial' | 'refused' | 'not_addressed';
 
 export interface Analysis {
   id: string;
   contractId: string;
+  versionId: string;
   model: string;
-  fileVersion: number;
   result: AnalysisResult;
   createdAt: string;
 }
@@ -77,6 +103,8 @@ export interface Analysis {
 export interface Draft {
   id: string;
   contractId: string;
+  /** La version à laquelle répond le message. */
+  versionId: string | null;
   instruction: string;
   subject: string;
   body: string;

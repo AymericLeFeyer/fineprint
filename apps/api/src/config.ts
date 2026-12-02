@@ -17,6 +17,8 @@ export const config = {
   publicUrl: (env('PUBLIC_URL') ?? 'http://localhost:5174').replace(/\/+$/, ''),
   studioUrl: (env('STUDIO_URL') ?? 'https://aylabs-creator-studio.lefeyer.fr').replace(/\/+$/, ''),
   studioApiKey: env('STUDIO_API_KEY'),
+  /** Copie NAS des contrats et sauvegarde de la base (voir archive.ts). Absent = désactivée. */
+  archiveDir: env('ARCHIVE_DIR') ? path.resolve(env('ARCHIVE_DIR')!) : null,
   /** En production, l'API sert aussi le front construit. */
   webDist: env('WEB_DIST'),
 };
