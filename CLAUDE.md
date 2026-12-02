@@ -111,10 +111,16 @@ ou studio.
 
 ## Déploiement
 
-`Dockerfile` à la racine (image unique, volume `/data`), `docker-compose.yml` (port hôte
-`PORT`, défaut 3010). Variables : `ANTHROPIC_API_KEY`, `FINEPRINT_MODEL`, `PUBLIC_URL`,
-`STUDIO_URL`, `STUDIO_API_KEY` (même valeur que `FINEPRINT_API_KEY` côté studio). Pas encore
-de `release.yml` ni de stack Dockhand : à ajouter pour suivre le flux `ship`.
+`release.yml` (appelle `ci.yml`) publie `ghcr.io/aymericlefeyer/fineprint` (`latest` +
+`main-<sha>`) à chaque push sur `main`. Stack Dockhand **`fineprint`** (Homelab), image
+unique, volume `fineprint-data` → `/data`, port hôte **3010**. On pousse avec
+`~/.claude/bin/ship ~/Git/fineprint`.
 
-**Aucune authentification sur l'interface** : à garder derrière le réseau local / VPN, comme
-le studio. Les contrats sont sensibles.
+Variables (Dockhand) : `ANTHROPIC_API_KEY` (secret), `FINEPRINT_MODEL`, `PUBLIC_URL`
+(`http://192.168.68.87:3010`), `STUDIO_URL`, `STUDIO_API_KEY` (secret, même valeur que
+`FINEPRINT_API_KEY` dans la stack du studio, qui joint Fine Print par
+`http://192.168.68.87:3010`).
+
+**Aucune authentification sur l'interface** : Fine Print n'est **pas** exposé par Pangolin,
+seulement sur le réseau local / VPN. Les contrats sont sensibles ; une exposition publique
+demanderait d'abord une authentification (Pangolin SSO, par exemple).

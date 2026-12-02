@@ -1,8 +1,8 @@
 name: CI
 on:
   pull_request:
-  push:
-    branches: [main]
+  # Appelé par release.yml avant toute publication d'image.
+  workflow_call:
 jobs:
   check:
     runs-on: ubuntu-latest
