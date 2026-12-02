@@ -75,6 +75,25 @@ L'agent **propose**, il n'écrit pas : chaque réponse porte des `memorySuggesti
 Un texte déjà connu — **écarté compris** — n'est jamais reproposé, sinon chaque analyse
 ramènerait ce qu'on a refusé.
 
+### Mes infos
+
+Table `profile` (ligne unique, migration 2) : nom, forme juridique, SIRET, TVA, adresse,
+signataire, e-mail, téléphone, signature, notes. **Un champ vide retombe sur la fiche société
+du studio** (`GET {STUDIO_URL}/api/legal/company`, `fetchStudioCompany`, gardée 10 min en
+mémoire ; « Relire le studio » passe `?fresh=1`). `GET /api/profile` rend `{ local, studio,
+studioError, effective }` ; l'agent reçoit `effective` (sans la signature) dans son prompt
+système, et signale un contrat qui ne serait pas au bon nom. La signature termine les
+messages préparés. Écran `/infos` : la valeur du studio s'affiche en filigrane d'un champ vide.
+
+## Thème
+
+Clair, sombre ou **système** (défaut), choisi dans l'en-tête (`ThemeToggle`) et retenu par
+l'appareil (`localStorage` `fp.theme`). Les couleurs sont des variables CSS (`index.css`) :
+`paper`, `surface` (cartes), `subtle`, `ink`, `muted`, `line`, `accent`, `danger`, `warn`,
+`ok`, redéfinies sous `.dark`. **Pas de `bg-white` ni de gris Tailwind en dur** : ils ne
+suivraient pas le thème. Les badges colorés portent leur variante `dark:`. Un script dans
+`index.html` pose la classe avant le premier rendu (sinon un éclair clair au chargement).
+
 ## Le lien avec le Creator Studio
 
 - **Lecture des sponsos** : `GET {STUDIO_URL}/api/sponsorships` (route ouverte du studio),

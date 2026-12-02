@@ -81,6 +81,24 @@ const MIGRATIONS: string[] = [
     updated_at TEXT NOT NULL
   );
   `,
+  // 2 : mes infos. Ligne unique ; un champ vide retombe sur la fiche société du studio.
+  `
+  CREATE TABLE profile (
+    id TEXT PRIMARY KEY CHECK (id = 'default'),
+    name TEXT NOT NULL DEFAULT '',
+    legal_form TEXT NOT NULL DEFAULT '',
+    siret TEXT NOT NULL DEFAULT '',
+    vat_number TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    contact_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    signature TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT
+  );
+  INSERT INTO profile (id) VALUES ('default');
+  `,
 ];
 
 export type Db = DatabaseSync;

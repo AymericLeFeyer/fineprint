@@ -13,8 +13,8 @@ type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
 
 const VARIANTS: Record<Variant, string> = {
   primary: 'bg-accent text-white hover:bg-accent/90',
-  secondary: 'border border-line bg-white hover:bg-slate-50',
-  ghost: 'hover:bg-slate-100',
+  secondary: 'border border-line bg-surface hover:bg-subtle',
+  ghost: 'hover:bg-subtle',
   danger: 'text-danger hover:bg-danger/10',
 };
 
@@ -42,7 +42,7 @@ export const Button = ({
 );
 
 export const Card = ({ className, children }: { className?: string; children: ReactNode }) => (
-  <section className={cn('rounded-xl border border-line bg-white p-4 shadow-xs', className)}>
+  <section className={cn('rounded-xl border border-line bg-surface p-4 shadow-xs', className)}>
     {children}
   </section>
 );
@@ -55,7 +55,7 @@ export const CardTitle = ({ children, action }: { children: ReactNode; action?: 
 );
 
 const field =
-  'w-full rounded-lg border border-line bg-white px-3 py-1.5 text-sm outline-none focus:border-accent focus:ring-2 focus:ring-accent/20';
+  'w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-sm outline-none focus:border-accent focus:ring-2 focus:ring-accent/20';
 
 export const Input = ({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) => (
   <input {...props} className={cn(field, className)} />
@@ -121,7 +121,7 @@ export const Modal = ({
         if (event.key === 'Escape') onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-xl bg-white p-5 shadow-xl">
+      <div className="w-full max-w-lg rounded-xl bg-surface p-5 shadow-xl">
         <h2 className="mb-4 text-base font-semibold">{title}</h2>
         {children}
       </div>

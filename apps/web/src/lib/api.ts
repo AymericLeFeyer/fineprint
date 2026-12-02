@@ -7,6 +7,8 @@ import type {
   Memory,
   MemoryKind,
   MemoryStatus,
+  Profile,
+  ProfileView,
   StudioSponsorship,
 } from './types.ts';
 
@@ -117,6 +119,10 @@ export const api = {
     payload: { kind?: MemoryKind; text?: string; status?: MemoryStatus },
   ) => request<Memory>(`/memories/${id}`, json('PATCH', payload)),
   deleteMemory: (id: string) => request<void>(`/memories/${id}`, { method: 'DELETE' }),
+
+  profile: (fresh = false) => request<ProfileView>(`/profile${fresh ? '?fresh=1' : ''}`),
+  updateProfile: (payload: Partial<Profile>) =>
+    request<ProfileView>('/profile', json('PATCH', payload)),
 
   studioSponsorships: () => request<StudioSponsorship[]>('/studio/sponsorships'),
   linkSponsorship: (id: string, s: StudioSponsorship) =>

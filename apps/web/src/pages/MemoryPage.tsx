@@ -47,7 +47,7 @@ export const SuggestedMemories = () => {
       <ul className="space-y-2">
         {suggested.data.map((memory) => (
           <li key={memory.id} className="flex items-start gap-2 text-sm">
-            <Badge className="mt-0.5 bg-white">{MEMORY_KIND_LABELS[memory.kind]}</Badge>
+            <Badge className="mt-0.5 bg-surface">{MEMORY_KIND_LABELS[memory.kind]}</Badge>
             <span className="flex-1">{memory.text}</span>
             <Button
               variant="ghost"

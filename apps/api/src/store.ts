@@ -11,7 +11,9 @@ import type {
   Memory,
   MemoryKind,
   MemoryStatus,
+  Profile,
 } from './domain.ts';
+import { PROFILE_FIELDS } from './domain.ts';
 import { notFound } from './errors.ts';
 
 type Row = Record<string, unknown>;
@@ -72,6 +74,19 @@ export interface ContractInput {
   notes?: string;
   text?: string;
 }
+
+const PROFILE_COLUMNS: Record<keyof Profile, string> = {
+  name: 'name',
+  legalForm: 'legal_form',
+  siret: 'siret',
+  vatNumber: 'vat_number',
+  address: 'address',
+  contactName: 'contact_name',
+  email: 'email',
+  phone: 'phone',
+  signature: 'signature',
+  notes: 'notes',
+};
 
 const CONTRACT_COLUMNS: Record<keyof ContractInput, string> = {
   title: 'title',
@@ -389,5 +404,25 @@ export class Store {
 
   deleteMemory(id: string): void {
     this.db.prepare('DELETE FROM memories WHERE id = ?').run(id);
+  }
+
+  // ── Mes infos ─────────────────────────────────────────────────────────────
+
+  profile(): Profile {
+    const row = this.db.prepare("SELECT * FROM profile WHERE id = 'default'").get() as Row;
+    return Object.fromEntries(
+      PROFILE_FIELDS.map((field) => [field, String(row[PROFILE_COLUMNS[field]] ?? '')]),
+    ) as unknown as Profile;
+  }
+
+  updateProfile(input: Partial<Profile>): Profile {
+    const fields = PROFILE_FIELDS.filter((field) => input[field] !== undefined);
+    if (fields.length > 0) {
+      const sets = fields.map((field) => `${PROFILE_COLUMNS[field]} = ?`).join(', ');
+      this.db
+        .prepare(`UPDATE profile SET ${sets}, updated_at = ? WHERE id = 'default'`)
+        .run(...fields.map((field) => input[field]!.trim()), now());
+    }
+    return this.profile();
   }
 }

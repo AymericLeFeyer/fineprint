@@ -10,11 +10,11 @@ export const STATUS_LABELS: Record<ContractStatus, string> = {
 };
 
 export const STATUS_TONES: Record<ContractStatus, string> = {
-  draft: 'bg-slate-100 text-slate-700',
-  negotiating: 'bg-amber-100 text-amber-800',
-  signed: 'bg-blue-100 text-blue-800',
-  active: 'bg-emerald-100 text-emerald-800',
-  ended: 'bg-slate-100 text-slate-500',
+  draft: 'bg-subtle text-ink',
+  negotiating: 'bg-amber-100 text-amber-800 dark:bg-amber-400/15 dark:text-amber-300',
+  signed: 'bg-blue-100 text-blue-800 dark:bg-blue-400/15 dark:text-blue-300',
+  active: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-400/15 dark:text-emerald-300',
+  ended: 'bg-subtle text-muted',
   cancelled: 'border border-line text-muted',
 };
 
@@ -43,13 +43,13 @@ export const SEVERITY_LABELS: Record<Severity, string> = {
 export const SEVERITY_TONES: Record<Severity, string> = {
   high: 'border-danger/40 bg-danger/5',
   medium: 'border-warn/50 bg-warn/10',
-  low: 'border-line bg-white',
+  low: 'border-line bg-surface',
 };
 
 export const SEVERITY_DOTS: Record<Severity, string> = {
   high: 'bg-danger',
   medium: 'bg-warn',
-  low: 'bg-slate-400',
+  low: 'bg-muted',
 };
 
 export const formatDate = (value: string | null): string => {

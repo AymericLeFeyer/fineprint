@@ -8,6 +8,7 @@ import type {
   Contract,
   Memory,
   MemoryKind,
+  Profile,
 } from '../domain.ts';
 import { readFile } from '../documents.ts';
 import { AppError, badRequest, upstream } from '../errors.ts';
@@ -37,17 +38,48 @@ const memoryBlock = (memories: Memory[]): string => {
     .join('\n\n');
 };
 
+const PROFILE_LABELS: Record<keyof Profile, string> = {
+  name: 'Nom / raison sociale',
+  legalForm: 'Forme juridique',
+  siret: 'SIRET',
+  vatNumber: 'TVA intracommunautaire',
+  address: 'Adresse',
+  contactName: 'Signataire',
+  email: 'E-mail',
+  phone: 'Téléphone',
+  signature: 'Signature des messages',
+  notes: 'À savoir sur moi',
+};
+
+const profileBlock = (profile: Profile): string => {
+  const lines = (Object.keys(PROFILE_LABELS) as (keyof Profile)[])
+    .filter((field) => field !== 'signature' && profile[field].trim())
+    .map((field) => `- ${PROFILE_LABELS[field]} : ${profile[field].trim()}`);
+  return lines.length ? lines.join('\n') : 'Non renseignées.';
+};
+
+/** Ce que l'agent sait de moi : mes infos (identité, société) et ma mémoire (attentes). */
+export interface AgentContext {
+  memories: Memory[];
+  profile: Profile;
+}
+
 /**
  * Le prompt système. La mémoire y vit, et c'est elle qui fait de l'agent autre chose qu'un
  * lecteur générique : il juge un contrat à l'aune de ce que JE veux.
  */
-const systemPrompt = (
-  memories: Memory[],
-): string => `Tu es l'assistant juridique et commercial d'un créateur de contenu YouTube francophone (domotique, tech, maison connectée). Tu l'aides à lire les contrats que lui envoient les marques (sponsoring, placement de produit, ambassadeur, cession de droits), à repérer ce qui compte, et à préparer ses demandes de modification.
+const systemPrompt = ({
+  memories,
+  profile,
+}: AgentContext): string => `Tu es l'assistant juridique et commercial d'un créateur de contenu YouTube francophone (domotique, tech, maison connectée). Tu l'aides à lire les contrats que lui envoient les marques (sponsoring, placement de produit, ambassadeur, cession de droits), à repérer ce qui compte, et à préparer ses demandes de modification.
 
 Tu n'es pas avocat et tu ne le prétends pas : quand un point mérite l'avis d'un professionnel (clause pénale lourde, cession de droits large, droit applicable étranger), dis-le simplement.
 
-Ce que tu sais de lui — à prendre comme référence pour juger chaque clause :
+Ses informations (c'est lui, « le Créateur » / « l'Influenceur » / « le Prestataire » du contrat) :
+
+${profileBlock(profile)}
+
+Ce que tu sais de ses attentes — à prendre comme référence pour juger chaque clause :
 
 ${memoryBlock(memories)}
 
@@ -55,6 +87,7 @@ Règles :
 - Écris en français, clair et direct, sans jargon inutile. Cite la clause ou l'article quand tu t'appuies dessus.
 - Ne jamais inventer une clause, un montant ou une date absents du contrat. Si l'information manque, dis-le.
 - Les dates sont au format AAAA-MM-JJ quand elles sont connues.
+- Si le contrat le désigne avec une identité, une forme juridique, un SIRET ou une adresse qui ne correspondent pas à ses informations, signale-le dans les alertes : un contrat au mauvais nom est un vrai problème.
 - Mémoire : propose dans "memorySuggestions" seulement des préférences DURABLES et générales que l'utilisateur a exprimées ou qui se déduisent clairement de ses demandes (ex. « Refuse toute exclusivité de plus de 30 jours »). Rien de propre à ce seul contrat, rien qui soit déjà dans la liste ci-dessus. Le plus souvent, la liste est vide.`;
 
 const contractHeader = (contract: Contract): string =>
@@ -127,7 +160,7 @@ export class ContractAgent {
   }
 
   private async ask<T>(
-    memories: Memory[],
+    context: AgentContext,
     messages: MessageParam[],
     schema: Record<string, unknown>,
     parser: z.ZodType<T>,
@@ -137,7 +170,7 @@ export class ContractAgent {
       const response = await this.anthropic().beta.messages.create({
         model: config.model,
         max_tokens: 16000,
-        system: systemPrompt(memories),
+        system: systemPrompt(context),
         messages,
         output_config: { effort, format: { type: 'json_schema', schema } },
         betas: ['server-side-fallback-2026-07-01'],
@@ -174,7 +207,7 @@ export class ContractAgent {
   }
 
   /** Lecture complète : TL;DR, obligations, échéances, alertes, points à négocier. */
-  analyze(contract: Contract, memories: Memory[], today: string): Promise<AnalysisResult> {
+  analyze(contract: Contract, context: AgentContext, today: string): Promise<AnalysisResult> {
     const instructions = `${contractHeader(contract)}
 Aujourd'hui : ${today}.
 
@@ -190,7 +223,7 @@ Lis ce contrat en entier, annexes comprises, et rends :
 - "negotiationPoints" : les modifications que je devrais demander, formulées comme une demande précise, avec la raison.
 - "memorySuggestions" : voir les règles.`;
     return this.ask(
-      memories,
+      context,
       [
         {
           role: 'user',
@@ -206,7 +239,7 @@ Lis ce contrat en entier, annexes comprises, et rends :
   /** Un message à envoyer à la marque. L'agent rédige, il n'envoie jamais rien. */
   draft(
     contract: Contract,
-    memories: Memory[],
+    context: AgentContext,
     analysis: Analysis | null,
     input: { instruction: string; points: string[]; tone: string; language: string },
   ) {
@@ -217,9 +250,9 @@ ${input.points.length ? `Points à demander :\n${input.points.map((p) => `- ${p}
 ${input.instruction ? `Mes indications : ${input.instruction}` : ''}
 Ton : ${input.tone}. Langue : ${input.language}.
 
-Règles du message : une salutation, puis chaque demande clairement identifiée (clause concernée, modification souhaitée, justification courte et positive), une proposition de suite (nouvelle version du contrat, appel), une formule de politesse. Pas de signature (elle est ajoutée ensuite). Ne promets rien que je n'ai pas indiqué ; si une information manque (un montant, une date), mets-la entre crochets [comme ceci]. "subject" : un objet d'e-mail court. "body" : texte brut, sans markdown.`;
+Règles du message : une salutation, puis chaque demande clairement identifiée (clause concernée, modification souhaitée, justification courte et positive), une proposition de suite (nouvelle version du contrat, appel), une formule de politesse. ${context.profile.signature.trim() ? `Termine par cette signature, telle quelle :\n${context.profile.signature.trim()}` : `Signe avec mon nom${context.profile.contactName.trim() ? ` (${context.profile.contactName.trim()})` : ''}, sans inventer de coordonnées.`} Ne promets rien que je n'ai pas indiqué ; si une information manque (un montant, une date), mets-la entre crochets [comme ceci]. "subject" : un objet d'e-mail court. "body" : texte brut, sans markdown.`;
     return this.ask(
-      memories,
+      context,
       [
         {
           role: 'user',
@@ -235,7 +268,7 @@ Règles du message : une salutation, puis chaque demande clairement identifiée 
   /** Une question libre sur le contrat, avec l'historique de la discussion. */
   chat(
     contract: Contract,
-    memories: Memory[],
+    context: AgentContext,
     analysis: Analysis | null,
     history: ChatMessage[],
     question: string,
@@ -250,6 +283,6 @@ Règles du message : une salutation, puis chaque demande clairement identifiée 
       ...history.slice(-20).map((m) => ({ role: m.role, content: m.content })),
       { role: 'user', content: question },
     ];
-    return this.ask(memories, messages, CHAT_SCHEMA, chatZ, 'medium');
+    return this.ask(context, messages, CHAT_SCHEMA, chatZ, 'medium');
   }
 }

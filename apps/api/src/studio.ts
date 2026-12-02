@@ -1,5 +1,5 @@
 import { config } from './config.ts';
-import type { StudioSponsorship } from './domain.ts';
+import type { StudioCompany, StudioSponsorship } from './domain.ts';
 import { upstream } from './errors.ts';
 
 /**
@@ -19,6 +19,9 @@ export const fetchStudioSponsorships = async (): Promise<StudioSponsorship[]> =>
     );
   }
   if (!response.ok) throw upstream(`Creator Studio a répondu ${response.status}.`);
+  if (!String(response.headers.get('content-type')).includes('json')) {
+    throw upstream('Creator Studio a répondu une page au lieu de son API (authentification ?).');
+  }
   const rows = (await response.json()) as Record<string, unknown>[];
   return rows.map((row) => ({
     id: String(row.id),
@@ -34,4 +37,43 @@ export const fetchStudioSponsorships = async (): Promise<StudioSponsorship[]> =>
           : null,
     amountCents: Number(row.amountCents ?? 0),
   }));
+};
+
+const COMPANY_TTL_MS = 10 * 60 * 1000;
+let companyCache: { at: number; value: StudioCompany } | null = null;
+
+/**
+ * La fiche société du studio (Paramètres → Société, écran Légal). Gardée dix minutes en
+ * mémoire : l'agent la relit à chaque appel, et elle ne change presque jamais. Le bouton
+ * « Actualiser » de l'écran passe `fresh`.
+ */
+export const fetchStudioCompany = async (fresh = false): Promise<StudioCompany> => {
+  if (!fresh && companyCache && Date.now() - companyCache.at < COMPANY_TTL_MS) {
+    return companyCache.value;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${config.studioUrl}/api/legal/company`, {
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (error) {
+    throw upstream(
+      `Creator Studio injoignable (${config.studioUrl}) : ${error instanceof Error ? error.message : error}`,
+    );
+  }
+  if (!response.ok) throw upstream(`Creator Studio a répondu ${response.status}.`);
+  if (!String(response.headers.get('content-type')).includes('json')) {
+    throw upstream('Creator Studio a répondu une page au lieu de son API (authentification ?).');
+  }
+  const row = (await response.json()) as Record<string, unknown>;
+  const text = (value: unknown) => (value == null ? '' : String(value).trim());
+  const value: StudioCompany = {
+    name: text(row.name),
+    legalForm: text(row.legalForm),
+    siret: text(row.siret),
+    vatNumber: text(row.vatNumber),
+    address: text(row.address),
+  };
+  companyCache = { at: Date.now(), value };
+  return value;
 };

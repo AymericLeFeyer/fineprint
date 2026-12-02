@@ -1,15 +1,48 @@
 @import 'tailwindcss';
 
-@theme {
+/* Le thème sombre suit la classe `dark` posée sur <html> (voir lib/theme.ts). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --paper: oklch(0.985 0.004 85);
+  --surface: oklch(1 0 0);
+  --subtle: oklch(0.965 0.005 260);
+  --ink: oklch(0.22 0.02 260);
+  --muted: oklch(0.55 0.02 260);
+  --line: oklch(0.91 0.01 260);
+  --accent: oklch(0.55 0.17 265);
+  --danger: oklch(0.58 0.2 25);
+  --warn: oklch(0.72 0.15 70);
+  --ok: oklch(0.6 0.14 155);
+  color-scheme: light;
+}
+
+.dark {
+  --paper: oklch(0.17 0.01 260);
+  --surface: oklch(0.21 0.012 260);
+  --subtle: oklch(0.26 0.012 260);
+  --ink: oklch(0.94 0.008 260);
+  --muted: oklch(0.7 0.015 260);
+  --line: oklch(0.32 0.014 260);
+  --accent: oklch(0.62 0.16 265);
+  --danger: oklch(0.7 0.17 25);
+  --warn: oklch(0.8 0.14 75);
+  --ok: oklch(0.72 0.14 155);
+  color-scheme: dark;
+}
+
+@theme inline {
   --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --color-ink: oklch(0.22 0.02 260);
-  --color-muted: oklch(0.55 0.02 260);
-  --color-line: oklch(0.91 0.01 260);
-  --color-paper: oklch(0.985 0.004 85);
-  --color-accent: oklch(0.55 0.17 265);
-  --color-danger: oklch(0.58 0.2 25);
-  --color-warn: oklch(0.72 0.15 70);
-  --color-ok: oklch(0.6 0.14 155);
+  --color-paper: var(--paper);
+  --color-surface: var(--surface);
+  --color-subtle: var(--subtle);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-danger: var(--danger);
+  --color-warn: var(--warn);
+  --color-ok: var(--ok);
 }
 
 body {

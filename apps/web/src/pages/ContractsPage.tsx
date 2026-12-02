@@ -144,7 +144,7 @@ export const ContractsPage = () => {
                   </Badge>
                 ) : null}
                 {contract.analyzedAt ? (
-                  <Badge className={contract.analysisStale ? 'bg-warn/15' : 'bg-slate-100'}>
+                  <Badge className={contract.analysisStale ? 'bg-warn/15' : 'bg-subtle'}>
                     <Sparkles className="size-3" />
                     {contract.analysisStale
                       ? 'Analyse périmée'

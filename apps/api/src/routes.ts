@@ -6,13 +6,16 @@ import { config } from './config.ts';
 import {
   CONTRACT_STATUSES,
   MEMORY_KINDS,
+  PROFILE_FIELDS,
+  type Profile,
+  type ProfileView,
   type ContractBrief,
   type MemoryStatus,
 } from './domain.ts';
 import { MAX_FILE_BYTES, readFile, removeFile, resolveMime, storeFile } from './documents.ts';
 import { AppError, badRequest } from './errors.ts';
 import type { Store } from './store.ts';
-import { fetchStudioSponsorships } from './studio.ts';
+import { fetchStudioCompany, fetchStudioSponsorships } from './studio.ts';
 
 const day = z
   .string()
@@ -66,6 +69,33 @@ const sameKey = (given: string, expected: string): boolean => {
 export const createRouter = (store: Store): Router => {
   const router = express.Router();
   const agent = new ContractAgent();
+
+  /**
+   * Mes infos : ma saisie, champ par champ, sinon la fiche société du studio. Un studio
+   * injoignable ne bloque rien : on garde ce qui a été saisi ici.
+   */
+  const profileView = async (fresh = false): Promise<ProfileView> => {
+    const local = store.profile();
+    let studio: ProfileView['studio'] = null;
+    let studioError: string | null = null;
+    try {
+      studio = await fetchStudioCompany(fresh);
+    } catch (error) {
+      studioError = error instanceof Error ? error.message : String(error);
+    }
+    const effective = Object.fromEntries(
+      PROFILE_FIELDS.map((field) => [
+        field,
+        local[field] || (studio && field in studio ? studio[field as keyof typeof studio] : ''),
+      ]),
+    ) as unknown as Profile;
+    return { local, studio, studioError, effective };
+  };
+
+  const agentContext = async () => ({
+    memories: store.memories('active'),
+    profile: (await profileView()).effective,
+  });
 
   router.get('/status', (_req, res) => {
     res.json({
@@ -153,7 +183,7 @@ export const createRouter = (store: Store): Router => {
 
   router.post('/contracts/:id/analysis', async (req, res) => {
     const contract = store.findContract(param(req, 'id'));
-    const result = await agent.analyze(contract, store.memories('active'), localToday(req));
+    const result = await agent.analyze(contract, await agentContext(), localToday(req));
     const analysis = store.saveAnalysis(contract.id, agent.model, contract.documentVersion, result);
     const suggested = store.suggestMemories(contract.id, result.memorySuggestions);
     res.json({ analysis, suggested });
@@ -178,7 +208,7 @@ export const createRouter = (store: Store): Router => {
     const contract = store.findContract(param(req, 'id'));
     const result = await agent.draft(
       contract,
-      store.memories('active'),
+      await agentContext(),
       store.latestAnalysis(contract.id),
       input,
     );
@@ -208,7 +238,7 @@ export const createRouter = (store: Store): Router => {
     const contract = store.findContract(param(req, 'id'));
     const result = await agent.chat(
       contract,
-      store.memories('active'),
+      await agentContext(),
       store.latestAnalysis(contract.id),
       store.chat(contract.id),
       message,
@@ -251,6 +281,30 @@ export const createRouter = (store: Store): Router => {
   router.delete('/memories/:id', (req, res) => {
     store.deleteMemory(param(req, 'id'));
     res.status(204).end();
+  });
+
+  // ── Mes infos ──────────────────────────────────────────────────────────────
+
+  router.get('/profile', async (req, res) => {
+    res.json(await profileView(req.query.fresh === '1'));
+  });
+
+  router.patch('/profile', async (req, res) => {
+    const input = z
+      .object(
+        Object.fromEntries(
+          PROFILE_FIELDS.map((field) => [
+            field,
+            z
+              .string()
+              .max(field === 'signature' || field === 'notes' ? 4000 : 400)
+              .optional(),
+          ]),
+        ) as Record<keyof Profile, z.ZodOptional<z.ZodString>>,
+      )
+      .parse(req.body);
+    store.updateProfile(input);
+    res.json(await profileView());
   });
 
   // ── Creator Studio ─────────────────────────────────────────────────────────

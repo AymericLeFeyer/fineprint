@@ -444,14 +444,14 @@ const ChatTab = ({ contract }: { contract: ContractView }) => {
               key={m.id}
               className={cn(
                 'max-w-[85%] rounded-xl px-3 py-2 text-sm whitespace-pre-wrap',
-                m.role === 'user' ? 'ml-auto bg-accent text-white' : 'bg-slate-100',
+                m.role === 'user' ? 'ml-auto bg-accent text-white' : 'bg-subtle',
               )}
             >
               {m.content}
             </div>
           ))}
           {send.isPending ? (
-            <div className="max-w-[85%] rounded-xl bg-slate-100 px-3 py-2 text-sm text-muted">
+            <div className="max-w-[85%] rounded-xl bg-subtle px-3 py-2 text-sm text-muted">
               L’agent relit le contrat…
             </div>
           ) : null}
@@ -506,7 +506,7 @@ const DocumentTab = ({ contract }: { contract: ContractView }) => {
       <Card>
         <CardTitle
           action={
-            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm font-medium hover:bg-slate-50">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm font-medium hover:bg-subtle">
               <Upload className="size-4" /> {contract.file ? 'Remplacer' : 'Déposer un fichier'}
               <input
                 type="file"
@@ -552,7 +552,7 @@ const DocumentTab = ({ contract }: { contract: ContractView }) => {
         <iframe
           title="Contrat"
           src={api.fileUrl(contract.id, contract.documentVersion)}
-          className="h-[75vh] w-full rounded-xl border border-line bg-white"
+          className="h-[75vh] w-full rounded-xl border border-line bg-surface"
         />
       ) : (
         <Card>

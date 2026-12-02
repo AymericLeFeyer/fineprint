@@ -134,3 +134,43 @@ export interface StudioSponsorship {
   productionTitle: string | null;
   amountCents: number;
 }
+
+/** Mes infos, telles que je les saisis ici. Chaque champ est une chaîne, vide = non saisi. */
+export interface Profile {
+  name: string;
+  legalForm: string;
+  siret: string;
+  vatNumber: string;
+  address: string;
+  contactName: string;
+  email: string;
+  phone: string;
+  signature: string;
+  notes: string;
+}
+
+export const PROFILE_FIELDS: (keyof Profile)[] = [
+  'name',
+  'legalForm',
+  'siret',
+  'vatNumber',
+  'address',
+  'contactName',
+  'email',
+  'phone',
+  'signature',
+  'notes',
+];
+
+/** Les champs que la fiche société du Creator Studio (Légal) sait remplir. */
+export type StudioCompany = Pick<Profile, 'name' | 'legalForm' | 'siret' | 'vatNumber' | 'address'>;
+
+export interface ProfileView {
+  /** Ce que j'ai saisi ici. */
+  local: Profile;
+  /** La fiche société du studio, `null` si le studio n'a pas répondu. */
+  studio: StudioCompany | null;
+  studioError: string | null;
+  /** Ce que l'agent utilise : ma saisie, sinon la valeur du studio. */
+  effective: Profile;
+}

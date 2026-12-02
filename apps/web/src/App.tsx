@@ -1,16 +1,18 @@
 import { useQuery } from '@tanstack/react-query';
-import { Brain, FileText } from 'lucide-react';
+import { Brain, FileText, UserRound } from 'lucide-react';
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom';
+import { ThemeToggle } from './components/ThemeToggle.tsx';
 import { cn } from './components/ui.tsx';
 import { api } from './lib/api.ts';
 import { ContractPage } from './pages/ContractPage.tsx';
 import { ContractsPage } from './pages/ContractsPage.tsx';
 import { MemoryPage } from './pages/MemoryPage.tsx';
+import { ProfilePage } from './pages/ProfilePage.tsx';
 
 const navClass = ({ isActive }: { isActive: boolean }) =>
   cn(
     'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium',
-    isActive ? 'bg-ink text-white' : 'text-muted hover:bg-slate-100 hover:text-ink',
+    isActive ? 'bg-ink text-paper' : 'text-muted hover:bg-subtle hover:text-ink',
   );
 
 export const App = () => {
@@ -38,7 +40,13 @@ export const App = () => {
                 <span className="rounded-full bg-accent px-1.5 text-xs text-white">{pending}</span>
               ) : null}
             </NavLink>
+            <NavLink to="/infos" className={navClass}>
+              <UserRound className="size-4" /> Mes infos
+            </NavLink>
           </nav>
+          <div className="ml-auto">
+            <ThemeToggle />
+          </div>
         </div>
       </header>
       {status.data && !status.data.agentConfigured ? (
@@ -51,6 +59,7 @@ export const App = () => {
           <Route path="/" element={<ContractsPage />} />
           <Route path="/contrats/:id" element={<ContractPage />} />
           <Route path="/memoire" element={<MemoryPage />} />
+          <Route path="/infos" element={<ProfilePage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
