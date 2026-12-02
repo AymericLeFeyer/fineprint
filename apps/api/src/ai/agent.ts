@@ -153,6 +153,12 @@ const analysisContext = (
     )}\nSignaux d'alerte :\n${r.redFlags.map((f) => `- [${f.severity}] ${f.title} : ${f.detail}`).join('\n')}`;
 };
 
+/** Ce que l'agent laisse voir pendant qu'il travaille (analyse en streaming). */
+export type AgentEvent =
+  | { type: 'phase'; phase: 'thinking' }
+  | { type: 'thinking'; text: string }
+  | { type: 'section'; section: string; index: number; total: number };
+
 /** Ce que j'ai déjà demandé à la marque sur la version précédente. */
 export interface PreviousRound {
   version: ContractVersion;
@@ -179,23 +185,67 @@ export class ContractAgent {
     return this.client;
   }
 
+  /**
+   * Un appel à Claude, toujours **streamé**. La réflexion compte dans `max_tokens` : à
+   * l'effort `high`, sur un vrai contrat, elle consommait les 16 000 tokens d'un appel simple
+   * avant la rédaction (« réponse coupée »). Le flux permet 64 000 sans délai d'attente HTTP,
+   * et `onEvent` fait remonter la réflexion résumée (`display: 'summarized'`) et la section
+   * en cours de rédaction, pour montrer l'agent au travail.
+   */
   private async ask<T>(
     context: AgentContext,
     messages: MessageParam[],
     schema: Record<string, unknown>,
     parser: z.ZodType<T>,
     effort: 'medium' | 'high',
+    onEvent?: (event: AgentEvent) => void,
   ): Promise<T> {
     try {
-      const response = await this.anthropic().beta.messages.create({
+      const params = {
         model: config.model,
-        max_tokens: 16000,
+        max_tokens: 64000,
         system: systemPrompt(context),
         messages,
-        output_config: { effort, format: { type: 'json_schema', schema } },
+        thinking: { type: 'adaptive' as const, display: 'summarized' as const },
+        output_config: { effort, format: { type: 'json_schema' as const, schema } },
         betas: ['server-side-fallback-2026-07-01'],
-        fallbacks: 'default',
-      });
+        fallbacks: 'default' as const,
+      };
+      const stream = this.anthropic().beta.messages.stream(params);
+      if (onEvent) {
+        const keys = Object.keys((schema as { properties: Record<string, unknown> }).properties);
+        let section: string | null = null;
+        let started = false;
+        const start = () => {
+          if (!started) {
+            started = true;
+            onEvent({ type: 'phase', phase: 'thinking' });
+          }
+        };
+        stream.on('thinking', (delta) => {
+          start();
+          onEvent({ type: 'thinking', text: delta });
+        });
+        stream.on('text', (_delta, snapshot) => {
+          start();
+          // La section en cours : la dernière clé de premier niveau apparue dans le JSON.
+          // Aucune clé imbriquée ne porte le nom d'une clé de premier niveau.
+          let current: string | null = null;
+          let at = -1;
+          for (const key of keys) {
+            const index = snapshot.lastIndexOf(`"${key}"`);
+            if (index > at) {
+              at = index;
+              current = key;
+            }
+          }
+          if (current && current !== section) {
+            section = current;
+            onEvent({ type: 'section', section, index: keys.indexOf(section), total: keys.length });
+          }
+        });
+      }
+      const response = await stream.finalMessage();
       if (response.stop_reason === 'refusal') {
         throw upstream('L’IA a refusé de traiter ce contrat.');
       }
@@ -233,6 +283,7 @@ export class ContractAgent {
     previous: PreviousRound | null,
     context: AgentContext,
     today: string,
+    onEvent?: (event: AgentEvent) => void,
   ): Promise<AnalysisResult> {
     const comparison = previous
       ? `
@@ -284,6 +335,7 @@ Lis ce contrat en entier, annexes comprises, et rends :
       ANALYSIS_SCHEMA,
       analysisZ,
       'high',
+      onEvent,
     );
   }
 

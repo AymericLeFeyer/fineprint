@@ -54,6 +54,17 @@ export interface ContractPayload {
   notes?: string;
 }
 
+/** Ce que l'agent laisse voir pendant une analyse. */
+export type AgentEvent =
+  | { type: 'phase'; phase: 'reading' | 'thinking' }
+  | { type: 'thinking'; text: string }
+  | { type: 'section'; section: string; index: number; total: number };
+
+type StreamEvent =
+  | AgentEvent
+  | { type: 'done'; analysis: Analysis; suggested: Memory[] }
+  | { type: 'error'; message: string };
+
 export interface Status {
   agentConfigured: boolean;
   model: string;
@@ -101,11 +112,46 @@ export const api = {
 
   /** La dernière analyse de chaque version. */
   analyses: (id: string) => request<Analysis[]>(`/contracts/${id}/analyses`),
-  analyze: (id: string, versionId: string) =>
-    request<{ analysis: Analysis; suggested: Memory[] }>(
-      `/contracts/${id}/versions/${versionId}/analysis?today=${localToday()}`,
-      { method: 'POST' },
-    ),
+  /**
+   * Analyse en flux (SSE sur un POST, d'où fetch et non EventSource) : `onEvent` reçoit la
+   * phase, la réflexion résumée et la section en cours ; la promesse rend le résultat.
+   */
+  analyze: async (
+    id: string,
+    versionId: string,
+    onEvent: (event: AgentEvent) => void,
+  ): Promise<{ analysis: Analysis; suggested: Memory[] }> => {
+    const response = await fetch(
+      `/api/contracts/${id}/versions/${versionId}/analysis?today=${localToday()}`,
+      { method: 'POST', headers: { Accept: 'text/event-stream' } },
+    );
+    if (!response.ok || !response.body) {
+      const body = await response.json().catch(() => null);
+      throw new ApiError(response.status, body?.error ?? `Erreur ${response.status}`);
+    }
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() ?? '';
+      for (const chunk of chunks) {
+        const data = chunk
+          .split('\n')
+          .filter((line) => line.startsWith('data: '))
+          .map((line) => line.slice(6))
+          .join('\n');
+        if (!data) continue;
+        const event = JSON.parse(data) as StreamEvent;
+        if (event.type === 'done') return { analysis: event.analysis, suggested: event.suggested };
+        if (event.type === 'error') throw new ApiError(502, event.message);
+        onEvent(event);
+      }
+    }
+    throw new ApiError(502, 'La connexion a été coupée avant la fin de l’analyse.');
+  },
 
   drafts: (id: string) => request<Draft[]>(`/contracts/${id}/drafts`),
   createDraft: (

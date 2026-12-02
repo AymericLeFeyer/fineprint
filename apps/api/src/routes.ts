@@ -275,35 +275,77 @@ export const createRouter = (store: Store): Router => {
     res.json(store.analyses(id));
   });
 
+  /**
+   * Analyser une version. Avec `Accept: text/event-stream`, la réponse est un flux SSE :
+   * `phase`, `thinking` (la réflexion résumée, par morceaux), `section` (la partie en cours
+   * de rédaction), puis `done` (`{ analysis, suggested }`) ou `error`. Sans, du JSON.
+   *
+   * L'analyse va au bout même si le navigateur se déconnecte (onglet fermé, réseau) : elle
+   * est enregistrée, et la fiche la montre au prochain chargement.
+   */
   router.post('/contracts/:id/versions/:versionId/analysis', async (req, res) => {
     const contract = store.findContract(param(req, 'id'));
     const version = store.findVersion(contract.id, param(req, 'versionId'));
-    const before = store.previousVersion(version);
-    const previous = before
-      ? {
-          version: before,
-          analysis: store.analysisOf(before.id),
-          drafts: store.drafts(contract.id, before.id),
-        }
-      : null;
-    const result = await agent.analyze(
-      contract,
-      version,
-      previous,
-      await agentContext(),
-      localToday(req),
-    );
-    const analysis = store.saveAnalysis(version, agent.model, result);
-    const suggested = store.suggestMemories(contract.id, result.memorySuggestions);
-    // Une version déjà stockée garde son TL;DR à jour sur le NAS.
-    if (version.storedAt && archiveConfigured()) {
-      try {
-        archiveSummary(contract, version, result, analysis.createdAt);
-      } catch (error) {
-        console.warn('TL;DR non copié sur le NAS :', error);
+    const streaming = String(req.header('accept')).includes('text/event-stream');
+    const send = (event: Record<string, unknown>) => {
+      if (streaming && !res.writableEnded && !res.destroyed) {
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
       }
+    };
+    let ping: NodeJS.Timeout | undefined;
+    if (streaming) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
+        Connection: 'keep-alive',
+      });
+      // Un commentaire toutes les 15 s : un proxy ne coupe pas une connexion silencieuse
+      // pendant que l'agent réfléchit.
+      ping = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+      }, 15_000);
+      send({ type: 'phase', phase: 'reading' });
     }
-    res.json({ analysis, suggested });
+    try {
+      const before = store.previousVersion(version);
+      const previous = before
+        ? {
+            version: before,
+            analysis: store.analysisOf(before.id),
+            drafts: store.drafts(contract.id, before.id),
+          }
+        : null;
+      const result = await agent.analyze(
+        contract,
+        version,
+        previous,
+        await agentContext(),
+        localToday(req),
+        streaming ? send : undefined,
+      );
+      const analysis = store.saveAnalysis(version, agent.model, result);
+      const suggested = store.suggestMemories(contract.id, result.memorySuggestions);
+      // Une version déjà stockée garde son TL;DR à jour sur le NAS.
+      if (version.storedAt && archiveConfigured()) {
+        try {
+          archiveSummary(contract, version, result, analysis.createdAt);
+        } catch (error) {
+          console.warn('TL;DR non copié sur le NAS :', error);
+        }
+      }
+      if (!streaming) {
+        res.json({ analysis, suggested });
+        return;
+      }
+      send({ type: 'done', analysis, suggested });
+    } catch (error) {
+      if (!streaming) throw error;
+      send({ type: 'error', message: error instanceof Error ? error.message : String(error) });
+    } finally {
+      clearInterval(ping);
+      if (streaming && !res.writableEnded) res.end();
+    }
   });
 
   router.get('/contracts/:id/drafts', (req, res) => {

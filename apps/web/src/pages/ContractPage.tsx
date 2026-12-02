@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { AnalysisProgress, newRun, type AnalysisRun } from '../components/AnalysisProgress.tsx';
 import { AnalysisView, ChangesList, RequestsList } from '../components/AnalysisView.tsx';
 import { VersionUploader, type VersionInput } from '../components/VersionUploader.tsx';
 import {
@@ -82,30 +83,53 @@ const byVersion = (analyses: Analysis[] | undefined) =>
  */
 const useAnalyzer = (contractId: string) => {
   const invalidate = useInvalidateAgent(contractId);
-  const [pending, setPending] = useState<Set<string>>(new Set());
+  const [runs, setRuns] = useState<Map<string, AnalysisRun>>(new Map());
   const [errors, setErrors] = useState<Map<string, string>>(new Map());
+  const update = (versionId: string, change: (run: AnalysisRun) => AnalysisRun) =>
+    setRuns((prev) => {
+      const run = prev.get(versionId);
+      return run ? new Map(prev).set(versionId, change(run)) : prev;
+    });
   const run = async (versionId: string) => {
-    setPending((prev) => new Set(prev).add(versionId));
+    setRuns((prev) => new Map(prev).set(versionId, newRun()));
     setErrors((prev) => {
       const next = new Map(prev);
       next.delete(versionId);
       return next;
     });
     try {
-      await api.analyze(contractId, versionId);
+      await api.analyze(contractId, versionId, (event) => {
+        if (event.type === 'phase') update(versionId, (r) => ({ ...r, phase: event.phase }));
+        if (event.type === 'thinking') {
+          update(versionId, (r) => ({
+            ...r,
+            phase: r.phase === 'reading' ? 'thinking' : r.phase,
+            thinking: r.thinking + event.text,
+          }));
+        }
+        if (event.type === 'section') {
+          update(versionId, (r) => ({
+            ...r,
+            phase: 'writing',
+            section: event.section,
+            sectionIndex: event.index,
+            sectionTotal: event.total,
+          }));
+        }
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setErrors((prev) => new Map(prev).set(versionId, message));
     } finally {
-      setPending((prev) => {
-        const next = new Set(prev);
+      setRuns((prev) => {
+        const next = new Map(prev);
         next.delete(versionId);
         return next;
       });
       await invalidate();
     }
   };
-  return { run, pending, errors };
+  return { run, runs, errors, pending: new Set(runs.keys()) };
 };
 
 type Analyzer = ReturnType<typeof useAnalyzer>;
@@ -294,6 +318,11 @@ const VersionCard = ({
         </p>
       ) : null}
 
+      {analyzer.runs.get(version.id) ? (
+        <div className="mt-3">
+          <AnalysisProgress run={analyzer.runs.get(version.id)!} />
+        </div>
+      ) : null}
       <ErrorText error={analyzer.errors.get(version.id) ?? storeIt.error ?? remove.error} />
 
       {result ? (
@@ -472,6 +501,9 @@ const SummaryTab = ({
         </Button>
       </div>
       <ErrorText error={analyzer.errors.get(version.id)} />
+      {analyzer.runs.get(version.id) ? (
+        <AnalysisProgress run={analyzer.runs.get(version.id)!} />
+      ) : null}
       <SuggestedMemories />
       {analysis ? (
         <>
@@ -480,12 +512,8 @@ const SummaryTab = ({
           </p>
           <AnalysisView result={analysis.result} />
         </>
-      ) : (
-        <Empty>
-          {analyzing
-            ? 'L’agent lit le contrat : compte une à deux minutes.'
-            : `La v${version.number} n’a pas encore été analysée.`}
-        </Empty>
+      ) : analyzing ? null : (
+        <Empty>La v{version.number} n’a pas encore été analysée.</Empty>
       )}
     </div>
   );

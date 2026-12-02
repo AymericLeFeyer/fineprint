@@ -111,6 +111,17 @@ avec `fallbacks: 'default'` (repli serveur sur refus) :
 - **Discuter** (`POST /contracts/:id/chat`) : questions libres, 20 derniers tours relus. La
   question n'est écrite qu'**après** la réponse : un échec ne laisse pas de tour orphelin.
 
+**Tous les appels sont streamés** (`beta.messages.stream`, `max_tokens` 64 000) : la
+réflexion (`thinking: adaptive`, `display: 'summarized'`) compte dans `max_tokens`, et à
+l'effort `high` elle consommait les 16 000 d'un appel simple avant la rédaction (« réponse
+coupée »). L'analyse expose le flux au navigateur : `POST …/analysis` avec
+`Accept: text/event-stream` rend des événements SSE `phase`, `thinking` (réflexion résumée),
+`section` (clé de premier niveau en cours de rédaction, repérée dans le JSON partiel), puis
+`done` ou `error`, avec un `: ping` toutes les 15 s pour les proxys. L'analyse va au bout
+même si le navigateur se déconnecte. Écran : `AnalysisProgress` (barre : réflexion en
+approche asymptotique de 40 %, puis une section sur douze ; chronomètre ; « voir la
+réflexion »). Pour tester sans clé : un faux serveur SSE et `ANTHROPIC_BASE_URL`.
+
 Le document part **en bloc `document`** pour un PDF (Claude lit la mise en page, les
 annexes scannées), en texte entre `<contrat>` sinon, précédé d'un libellé de version ; le
 dernier bloc porte un `cache_control` : la discussion relit la même version à chaque question.
