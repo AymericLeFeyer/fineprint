@@ -1,0 +1,129 @@
+import type {
+  Analysis,
+  ChatMessage,
+  ContractStatus,
+  ContractView,
+  Draft,
+  Memory,
+  MemoryKind,
+  MemoryStatus,
+  StudioSponsorship,
+} from './types.ts';
+
+/** Le seul endroit qui parle HTTP. */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
+  const response = await fetch(`/api${path}`, init);
+  if (response.status === 204) return undefined as T;
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(response.status, body?.error ?? `Erreur ${response.status}`);
+  }
+  return body as T;
+};
+
+const json = (method: string, body: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+const localToday = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+export interface ContractPayload {
+  title?: string;
+  brandName?: string;
+  status?: ContractStatus;
+  amount?: number | null;
+  signedAt?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+  notes?: string;
+  text?: string;
+}
+
+export interface Status {
+  agentConfigured: boolean;
+  model: string;
+  studioUrl: string;
+  studioKeyConfigured: boolean;
+}
+
+export const api = {
+  status: () => request<Status>('/status'),
+
+  contracts: () => request<ContractView[]>('/contracts'),
+  contract: (id: string) => request<ContractView>(`/contracts/${id}`),
+  createContract: (payload: ContractPayload) =>
+    request<ContractView>('/contracts', json('POST', payload)),
+  updateContract: (id: string, payload: ContractPayload) =>
+    request<ContractView>(`/contracts/${id}`, json('PATCH', payload)),
+  deleteContract: (id: string) => request<void>(`/contracts/${id}`, { method: 'DELETE' }),
+  uploadFile: (id: string, file: File) =>
+    request<ContractView>(`/contracts/${id}/file`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name),
+      },
+      body: file,
+    }),
+  removeFile: (id: string) => request<ContractView>(`/contracts/${id}/file`, { method: 'DELETE' }),
+  fileUrl: (id: string, version: number) => `/api/contracts/${id}/file?v=${version}`,
+
+  analysis: (id: string) => request<Analysis | null>(`/contracts/${id}/analysis`),
+  analyze: (id: string) =>
+    request<{ analysis: Analysis; suggested: Memory[] }>(
+      `/contracts/${id}/analysis?today=${localToday()}`,
+      { method: 'POST' },
+    ),
+
+  drafts: (id: string) => request<Draft[]>(`/contracts/${id}/drafts`),
+  createDraft: (
+    id: string,
+    payload: { instruction: string; points: string[]; tone: string; language: string },
+  ) =>
+    request<{ draft: Draft; suggested: Memory[] }>(
+      `/contracts/${id}/drafts`,
+      json('POST', payload),
+    ),
+  deleteDraft: (id: string, draftId: string) =>
+    request<void>(`/contracts/${id}/drafts/${draftId}`, { method: 'DELETE' }),
+
+  chat: (id: string) => request<ChatMessage[]>(`/contracts/${id}/chat`),
+  sendChat: (id: string, message: string) =>
+    request<{ messages: ChatMessage[]; suggested: Memory[] }>(
+      `/contracts/${id}/chat`,
+      json('POST', { message }),
+    ),
+  clearChat: (id: string) => request<void>(`/contracts/${id}/chat`, { method: 'DELETE' }),
+
+  memories: (status?: MemoryStatus) =>
+    request<Memory[]>(`/memories${status ? `?status=${status}` : ''}`),
+  createMemory: (payload: { kind: MemoryKind; text: string }) =>
+    request<Memory>('/memories', json('POST', payload)),
+  updateMemory: (
+    id: string,
+    payload: { kind?: MemoryKind; text?: string; status?: MemoryStatus },
+  ) => request<Memory>(`/memories/${id}`, json('PATCH', payload)),
+  deleteMemory: (id: string) => request<void>(`/memories/${id}`, { method: 'DELETE' }),
+
+  studioSponsorships: () => request<StudioSponsorship[]>('/studio/sponsorships'),
+  linkSponsorship: (id: string, s: StudioSponsorship) =>
+    request<ContractView>(
+      `/contracts/${id}/sponsorships/${s.id}`,
+      json('PUT', { label: s.label, brandName: s.brandName, productionTitle: s.productionTitle }),
+    ),
+  unlinkSponsorship: (id: string, sponsorshipId: string) =>
+    request<ContractView>(`/contracts/${id}/sponsorships/${sponsorshipId}`, { method: 'DELETE' }),
+};

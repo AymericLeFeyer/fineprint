@@ -1,0 +1,255 @@
+import Anthropic from '@anthropic-ai/sdk';
+import type { z } from 'zod';
+import { config } from '../config.ts';
+import type {
+  Analysis,
+  AnalysisResult,
+  ChatMessage,
+  Contract,
+  Memory,
+  MemoryKind,
+} from '../domain.ts';
+import { readFile } from '../documents.ts';
+import { AppError, badRequest, upstream } from '../errors.ts';
+import { ANALYSIS_SCHEMA, CHAT_SCHEMA, DRAFT_SCHEMA, analysisZ, chatZ, draftZ } from './schemas.ts';
+
+type ContentBlock = Anthropic.Beta.BetaContentBlockParam;
+type MessageParam = Anthropic.Beta.BetaMessageParam;
+
+const MEMORY_LABELS: Record<MemoryKind, string> = {
+  expectation: 'Attentes',
+  need: 'Besoins',
+  red_line: 'Lignes rouges (non négociables)',
+  style: 'Ton et façon de négocier',
+  fact: 'Faits sur moi et mon activité',
+};
+
+const memoryBlock = (memories: Memory[]): string => {
+  if (memories.length === 0) {
+    return "Je n'ai encore rien noté sur mes attentes : propose ce qu'il te semble utile de retenir.";
+  }
+  const groups = new Map<MemoryKind, string[]>();
+  for (const memory of memories) {
+    groups.set(memory.kind, [...(groups.get(memory.kind) ?? []), memory.text]);
+  }
+  return [...groups]
+    .map(([kind, texts]) => `## ${MEMORY_LABELS[kind]}\n${texts.map((t) => `- ${t}`).join('\n')}`)
+    .join('\n\n');
+};
+
+/**
+ * Le prompt système. La mémoire y vit, et c'est elle qui fait de l'agent autre chose qu'un
+ * lecteur générique : il juge un contrat à l'aune de ce que JE veux.
+ */
+const systemPrompt = (
+  memories: Memory[],
+): string => `Tu es l'assistant juridique et commercial d'un créateur de contenu YouTube francophone (domotique, tech, maison connectée). Tu l'aides à lire les contrats que lui envoient les marques (sponsoring, placement de produit, ambassadeur, cession de droits), à repérer ce qui compte, et à préparer ses demandes de modification.
+
+Tu n'es pas avocat et tu ne le prétends pas : quand un point mérite l'avis d'un professionnel (clause pénale lourde, cession de droits large, droit applicable étranger), dis-le simplement.
+
+Ce que tu sais de lui — à prendre comme référence pour juger chaque clause :
+
+${memoryBlock(memories)}
+
+Règles :
+- Écris en français, clair et direct, sans jargon inutile. Cite la clause ou l'article quand tu t'appuies dessus.
+- Ne jamais inventer une clause, un montant ou une date absents du contrat. Si l'information manque, dis-le.
+- Les dates sont au format AAAA-MM-JJ quand elles sont connues.
+- Mémoire : propose dans "memorySuggestions" seulement des préférences DURABLES et générales que l'utilisateur a exprimées ou qui se déduisent clairement de ses demandes (ex. « Refuse toute exclusivité de plus de 30 jours »). Rien de propre à ce seul contrat, rien qui soit déjà dans la liste ci-dessus. Le plus souvent, la liste est vide.`;
+
+const contractHeader = (contract: Contract): string =>
+  [
+    `Contrat : « ${contract.title} »`,
+    contract.brandName ? `Marque : ${contract.brandName}` : null,
+    contract.notes ? `Mes notes : ${contract.notes}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+/**
+ * Le document lui-même. Un PDF part en bloc `document` (Claude lit la mise en page), le
+ * texte extrait ou collé part entre balises. Marqué pour le cache : la discussion relit le
+ * même contrat à chaque question.
+ */
+const documentBlocks = (contract: Contract): ContentBlock[] => {
+  const blocks: (Anthropic.Beta.BetaRequestDocumentBlock | Anthropic.Beta.BetaTextBlockParam)[] =
+    [];
+  if (contract.file?.mime === 'application/pdf') {
+    const data = readFile(contract.id);
+    if (data) {
+      blocks.push({
+        type: 'document',
+        source: { type: 'base64', media_type: 'application/pdf', data: data.toString('base64') },
+        title: contract.file.name,
+      });
+    }
+  }
+  if (contract.text.trim()) {
+    blocks.push({ type: 'text', text: `<contrat>\n${contract.text}\n</contrat>` });
+  }
+  if (blocks.length === 0) {
+    throw badRequest(
+      'Ce contrat n’a ni fichier ni texte : ajoute le document avant de lancer l’agent.',
+    );
+  }
+  const last = blocks[blocks.length - 1]!;
+  last.cache_control = { type: 'ephemeral' };
+  return blocks;
+};
+
+const analysisContext = (analysis: Analysis | null): string => {
+  if (!analysis) return '';
+  const r = analysis.result;
+  return `\n\nMon analyse précédente de ce contrat :\nTL;DR : ${r.tldr}\nPoints à négocier :\n${r.negotiationPoints
+    .map((p) => `- ${p.clause} : ${p.ask} (${p.why})`)
+    .join(
+      '\n',
+    )}\nSignaux d'alerte :\n${r.redFlags.map((f) => `- [${f.severity}] ${f.title} : ${f.detail}`).join('\n')}`;
+};
+
+export class ContractAgent {
+  private client: Anthropic | null = null;
+
+  get configured(): boolean {
+    return config.anthropicApiKey !== null;
+  }
+
+  get model(): string {
+    return config.model;
+  }
+
+  private anthropic(): Anthropic {
+    if (!config.anthropicApiKey) {
+      throw badRequest('ANTHROPIC_API_KEY n’est pas définie : l’agent est désactivé.');
+    }
+    this.client ??= new Anthropic({ apiKey: config.anthropicApiKey });
+    return this.client;
+  }
+
+  private async ask<T>(
+    memories: Memory[],
+    messages: MessageParam[],
+    schema: Record<string, unknown>,
+    parser: z.ZodType<T>,
+    effort: 'medium' | 'high',
+  ): Promise<T> {
+    try {
+      const response = await this.anthropic().beta.messages.create({
+        model: config.model,
+        max_tokens: 16000,
+        system: systemPrompt(memories),
+        messages,
+        output_config: { effort, format: { type: 'json_schema', schema } },
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+      });
+      if (response.stop_reason === 'refusal') {
+        throw upstream('L’IA a refusé de traiter ce contrat.');
+      }
+      if (response.stop_reason === 'max_tokens') {
+        throw upstream('La réponse de l’IA a été coupée : le contrat est peut-être trop long.');
+      }
+      const text = response.content
+        .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+        .join('')
+        .trim();
+      const parsed = parser.safeParse(JSON.parse(text));
+      if (!parsed.success) throw upstream('L’IA a rendu une réponse inattendue : réessaie.');
+      return parsed.data;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      if (error instanceof SyntaxError)
+        throw upstream('L’IA a rendu un JSON illisible : réessaie.');
+      if (error instanceof Anthropic.AuthenticationError) {
+        throw upstream('Clé API Anthropic refusée : vérifie ANTHROPIC_API_KEY.');
+      }
+      if (error instanceof Anthropic.RateLimitError) {
+        throw upstream('L’API Anthropic limite les appels : réessaie dans un instant.');
+      }
+      if (error instanceof Anthropic.APIError) {
+        throw upstream(`Erreur de l’API Anthropic (${error.status ?? '?'}) : ${error.message}`);
+      }
+      throw upstream(`IA injoignable : ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** Lecture complète : TL;DR, obligations, échéances, alertes, points à négocier. */
+  analyze(contract: Contract, memories: Memory[], today: string): Promise<AnalysisResult> {
+    const instructions = `${contractHeader(contract)}
+Aujourd'hui : ${today}.
+
+Lis ce contrat en entier, annexes comprises, et rends :
+- "tldr" : 3 à 5 phrases, ce que je dois retenir avant de tourner et de signer.
+- "parties" : qui signe avec qui (raison sociale si présente).
+- "amount" : la rémunération et ses modalités de paiement (montant, échéance, conditions), ou « Non précisé ».
+- "mustDo" : ce que je m'engage à faire, concrètement, pour la vidéo (mentions obligatoires, durée d'intégration, liens, codes promo, validation préalable, délais de livraison…). Phrases courtes et actionnables.
+- "mustNotDo" : ce qui m'est interdit (concurrents, propos, exclusivités, suppression de la vidéo…).
+- "keyPoints" : les autres points importants (durée, droits d'utilisation et cession, exclusivité, résiliation, pénalités, confidentialité, droit applicable), chacun avec un libellé court.
+- "deadlines" : toutes les échéances (livraison du brouillon, publication, paiement, fin d'exclusivité…), date AAAA-MM-JJ si calculable, sinon null avec le libellé qui l'exprime (ex. « 15 jours après réception du produit »).
+- "redFlags" : les clauses risquées ou contraires à mes attentes, avec leur gravité (high = je ne devrais pas signer en l'état ; medium = à négocier ; low = à surveiller) et la clause concernée.
+- "negotiationPoints" : les modifications que je devrais demander, formulées comme une demande précise, avec la raison.
+- "memorySuggestions" : voir les règles.`;
+    return this.ask(
+      memories,
+      [
+        {
+          role: 'user',
+          content: [...documentBlocks(contract), { type: 'text', text: instructions }],
+        },
+      ],
+      ANALYSIS_SCHEMA,
+      analysisZ,
+      'high',
+    );
+  }
+
+  /** Un message à envoyer à la marque. L'agent rédige, il n'envoie jamais rien. */
+  draft(
+    contract: Contract,
+    memories: Memory[],
+    analysis: Analysis | null,
+    input: { instruction: string; points: string[]; tone: string; language: string },
+  ) {
+    const instructions = `${contractHeader(contract)}${analysisContext(analysis)}
+
+Rédige le message que j'enverrai à mon contact chez la marque pour demander des modifications au contrat.
+${input.points.length ? `Points à demander :\n${input.points.map((p) => `- ${p}`).join('\n')}` : ''}
+${input.instruction ? `Mes indications : ${input.instruction}` : ''}
+Ton : ${input.tone}. Langue : ${input.language}.
+
+Règles du message : une salutation, puis chaque demande clairement identifiée (clause concernée, modification souhaitée, justification courte et positive), une proposition de suite (nouvelle version du contrat, appel), une formule de politesse. Pas de signature (elle est ajoutée ensuite). Ne promets rien que je n'ai pas indiqué ; si une information manque (un montant, une date), mets-la entre crochets [comme ceci]. "subject" : un objet d'e-mail court. "body" : texte brut, sans markdown.`;
+    return this.ask(
+      memories,
+      [
+        {
+          role: 'user',
+          content: [...documentBlocks(contract), { type: 'text', text: instructions }],
+        },
+      ],
+      DRAFT_SCHEMA,
+      draftZ,
+      'medium',
+    );
+  }
+
+  /** Une question libre sur le contrat, avec l'historique de la discussion. */
+  chat(
+    contract: Contract,
+    memories: Memory[],
+    analysis: Analysis | null,
+    history: ChatMessage[],
+    question: string,
+  ) {
+    const intro: ContentBlock = {
+      type: 'text',
+      text: `${contractHeader(contract)}${analysisContext(analysis)}\n\nJe vais te poser des questions sur ce contrat. Réponds dans "answer" en texte simple (listes à tirets permises), concis, en citant les clauses. Si je t'exprime une préférence durable, propose-la dans "memorySuggestions".`,
+    };
+    const messages: MessageParam[] = [
+      { role: 'user', content: [...documentBlocks(contract), intro] },
+      { role: 'assistant', content: 'Bien reçu, j’ai lu le contrat. Je t’écoute.' },
+      ...history.slice(-20).map((m) => ({ role: m.role, content: m.content })),
+      { role: 'user', content: question },
+    ];
+    return this.ask(memories, messages, CHAT_SCHEMA, chatZ, 'medium');
+  }
+}

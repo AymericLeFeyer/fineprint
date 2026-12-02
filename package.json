@@ -1,0 +1,28 @@
+{
+  "name": "fineprint",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Les contrats de marque : stockage, lecture par un agent IA, messages de négociation, TL;DR pour le Creator Studio",
+  "type": "module",
+  "workspaces": [
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "npm run dev -w @fp/api",
+    "dev:web": "npm run dev -w @fp/web",
+    "build": "npm run build -w @fp/api && npm run build -w @fp/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "start": "npm run start -w @fp/api",
+    "format": "prettier --write \"apps/*/src/**/*.{ts,tsx,css}\"",
+    "format:check": "prettier --check \"apps/*/src/**/*.{ts,tsx,css}\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.5",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,17 @@
+services:
+  fineprint:
+    image: ghcr.io/aymericlefeyer/fineprint:${TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - '${PORT:-3010}:3002'
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      FINEPRINT_MODEL: ${FINEPRINT_MODEL:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      STUDIO_URL: ${STUDIO_URL:-https://aylabs-creator-studio.lefeyer.fr}
+      STUDIO_API_KEY: ${STUDIO_API_KEY:-}
+    volumes:
+      - fineprint-data:/data
+
+volumes:
+  fineprint-data:
